@@ -22,7 +22,7 @@ import sys
 import tarfile
 
 from build_patched_support import (
-    BASE_URL, SOURCES, VERSION, answer, invoke, patched_sources, sha_bytes, sha_file,
+    BASE_URL, PATCHES, SOURCES, TU_BY_PATH, VERSION, answer, invoke, sha_bytes, sha_file,
 )
 
 EXPECTED_UNITS = ("CrashRecoveryContext.cpp", "Process.cpp", "Signals.cpp")
@@ -158,6 +158,52 @@ def get_source_windows(out: Path) -> tuple[Path, list[dict]]:
     if not (source / "llvm/lib/Support/CrashRecoveryContext.cpp").is_file():
         raise RuntimeError("Unexpected upstream source archive layout")
     return source, records
+
+
+
+def patched_sources_windows(source: Path, out: Path) -> tuple[list[str], list[dict]]:
+    """Apply the exact version-pinned patches using canonical LF bytes.
+
+    A Windows Git checkout can convert the patch text to CRLF; the verified
+    LLVM release tarballs retain upstream LF source bytes. Do not modify the
+    extracted upstream source to work around line endings, and do not relax
+    git apply's context matching. Normalize only the independently checked-out
+    patch files into a separate directory, with both digests in the report.
+    """
+    invoke(["git", "init", "--quiet", source])
+    invoke(["git", "config", "core.autocrlf", "false"], cwd=source)
+    invoke(["git", "config", "core.safecrlf", "false"], cwd=source)
+    canonical = out / "lf-patches"
+    canonical.mkdir()
+    units: set[str] = set()
+    records = []
+    patch_root = Path(__file__).resolve().parent / "llvm-patches"
+    for name in PATCHES:
+        raw = (patch_root / name).read_bytes()
+        normalized = raw.replace(b"\r\n", b"\n")
+        if b"\r" in normalized:
+            raise RuntimeError(f"Unexpected bare CR in {name}")
+        patch = canonical / name
+        patch.write_bytes(normalized)
+        changes = re.findall(r"^diff --git a/(\S+) b/(\S+)$",
+                             normalized.decode("utf-8"), re.M)
+        if not changes:
+            raise RuntimeError(f"Patch contains no changed paths: {name}")
+        paths = []
+        for old, new in changes:
+            if old != new or old not in TU_BY_PATH:
+                raise RuntimeError(f"Unknown patched path: {old} -> {new}")
+            units.add(TU_BY_PATH[old])
+            paths.append(old)
+        print(f"Patch line endings for {name}: checkout CRLF={raw.count(bytes([13,10]))}, "
+              f"LF digest={sha_bytes(normalized)}", flush=True)
+        invoke(["git", "-c", "core.autocrlf=false", "apply", "--check", patch], cwd=source)
+        invoke(["git", "-c", "core.autocrlf=false", "apply", patch], cwd=source)
+        records.append({"name": name, "sha256": sha_bytes(normalized),
+                        "checkout_sha256": sha_bytes(raw), "paths": paths})
+    if units != set(EXPECTED_UNITS):
+        raise RuntimeError(f"Unexpected Support translation-unit set: {sorted(units)}")
+    return sorted(units), records
 
 
 def cmake_bool(config: str, key: str, default: bool) -> bool:
@@ -303,7 +349,7 @@ def main() -> None:
     members = read_coff_archive(archive, machine)
     print(f"Original COFF archive: {archive} ({len(members)} native members)", flush=True)
     source, source_records = get_source_windows(out)
-    units, patch_records = patched_sources(source)
+    units, patch_records = patched_sources_windows(source, out)
     if tuple(units) != EXPECTED_UNITS:
         raise RuntimeError(f"Unexpected patched translation units: {units}")
     config_include, config_origin = private_config_header(
