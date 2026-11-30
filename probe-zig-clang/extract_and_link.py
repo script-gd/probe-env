@@ -9,6 +9,8 @@ paths rather than silently using the host SDK.
 from __future__ import annotations
 
 import argparse
+from collections import Counter
+from collections.abc import Sequence
 import hashlib
 import json
 import os
@@ -206,7 +208,32 @@ def compile_policy(argv: list[str], target: Target) -> tuple[str, list[str]]:
     return triple, relevant
 
 
-def linker_command(trace: str, target: Target, seed_obj: Path, seed_output: Path, stage: Path) -> list[str]:
+def as_paths(value: Path | Sequence[Path]) -> list[Path]:
+    return [value] if isinstance(value, Path) else list(value)
+
+
+def seed_replacements(seed_obj: Path | Sequence[Path],
+                      independent_obj: Path | Sequence[Path]) -> dict[Path, list[Path]]:
+    seeds = as_paths(seed_obj)
+    replacements = as_paths(independent_obj)
+    if not seeds or not replacements or len(set(seeds)) != len(seeds):
+        raise RuntimeError("invalid translation-unit object mapping")
+    if len(set(replacements)) != len(replacements):
+        raise RuntimeError("independent translation-unit output collision")
+    # A separate seed fixture can discover a complete target kit using a
+    # known-working link, independent of whether the project itself compiles.
+    if len(seeds) == 1:
+        return {seeds[0]: replacements}
+    if len(seeds) != len(replacements):
+        raise RuntimeError("multiple seed objects require a one-to-one mapping")
+    return {seed: [replacement] for seed, replacement in zip(seeds, replacements)}
+
+
+def linker_command(trace: str, target: Target, seed_obj: Path | Sequence[Path],
+                   seed_output: Path, stage: Path) -> list[str]:
+    seeds = set(as_paths(seed_obj))
+    if not seeds:
+        raise RuntimeError("no seed objects")
     exact: list[list[str]] = []
     fallback: list[list[str]] = []
     for line in trace.splitlines():
@@ -227,9 +254,13 @@ def linker_command(trace: str, target: Target, seed_obj: Path, seed_output: Path
                 continue
             if target.os == "windows" and not any(arg.upper() in {"-DLL", "/DLL"} for arg in argv):
                 continue
-        has_seed = any(not arg.startswith("-") and at_path(arg, stage) == seed_obj
-                       for arg in argv)
-        if not has_seed:
+        observed = set()
+        for arg in argv:
+            if target.os == "windows" and arg.upper().startswith(("-WHOLEARCHIVE:", "/WHOLEARCHIVE:")):
+                observed.add(at_path(arg.split(":", 1)[1], stage))
+            elif not arg.startswith("-"):
+                observed.add(at_path(arg, stage))
+        if not seeds.issubset(observed):
             continue
         fallback.append(argv)
         output = None
@@ -271,15 +302,17 @@ class Pack:
         return dest
 
 
-def replay_elf_coff(argv: list[str], target: Target, stage: Path, seed_obj: Path,
-                     independent_obj: Path, output: Path, pack: Pack) -> list[str]:
+def replay_elf_coff(argv: list[str], target: Target, stage: Path,
+                     seed_obj: Path | Sequence[Path], independent_obj: Path | Sequence[Path],
+                     output: Path, pack: Pack) -> list[str]:
     """Replay exact link arguments, except replace seed input and relocate immutable files.
 
     The probe deliberately requires explicit Zig-bundled input paths, not a
     general compiler-driver path-search implementation.
     """
     relocated: list[str] = []
-    replaced = 0
+    replacements = seed_replacements(seed_obj, independent_obj)
+    replaced: Counter[Path] = Counter()
     i = 0
     while i < len(argv):
         arg = argv[i]
@@ -309,12 +342,12 @@ def replay_elf_coff(argv: list[str], target: Target, stage: Path, seed_obj: Path
             if upper.startswith(("-WHOLEARCHIVE:", "/WHOLEARCHIVE:", "-DEF:", "/DEF:")):
                 flag, value = arg.split(":", 1)
                 item = at_path(value, stage)
-                if item == seed_obj:
-                    replacement = independent_obj
-                    replaced += 1
+                if item in replacements:
+                    relocated.extend(flag + ":" + str(replacement)
+                                     for replacement in replacements[item])
+                    replaced[item] += 1
                 else:
-                    replacement = pack.copy(item)
-                relocated.append(flag + ":" + str(replacement))
+                    relocated.append(flag + ":" + str(pack.copy(item)))
                 continue
         if target.os == "linux":
             if arg in {"-soname", "--soname", "-h"}:
@@ -344,9 +377,9 @@ def replay_elf_coff(argv: list[str], target: Target, stage: Path, seed_obj: Path
             raise RuntimeError(f"unexpected response-file argument: {arg}")
 
         item = at_path(arg, stage)
-        if item == seed_obj:
-            relocated.append(str(independent_obj))
-            replaced += 1
+        if item in replacements:
+            relocated.extend(map(str, replacements[item]))
+            replaced[item] += 1
         elif item.is_file():
             relocated.append(str(pack.copy(item)))
         else:
@@ -357,8 +390,8 @@ def replay_elf_coff(argv: list[str], target: Target, stage: Path, seed_obj: Path
             if str(stage) in arg:
                 raise RuntimeError(f"unhandled staging path in linker argument: {arg}")
             relocated.append(arg)
-    if replaced != 1:
-        raise RuntimeError(f"expected one seed object replacement, got {replaced}")
+    if any(replaced[seed] != 1 for seed in replacements):
+        raise RuntimeError(f"expected one replacement for every seed object, got {dict(replaced)}")
     if target.os == "linux":
         # ELF shared libraries may otherwise link with an unresolved function
         # without a failing exit status. This fixture should resolve all calls.
@@ -366,8 +399,9 @@ def replay_elf_coff(argv: list[str], target: Target, stage: Path, seed_obj: Path
     return relocated
 
 
-def build_macho_args(argv: list[str], target: Target, stage: Path, zig_lib: Path, seed_obj: Path,
-                     independent_obj: Path, output: Path, pack: Pack) -> list[str]:
+def build_macho_args(argv: list[str], target: Target, stage: Path, zig_lib: Path,
+                     seed_obj: Path | Sequence[Path], independent_obj: Path | Sequence[Path],
+                     output: Path, pack: Pack) -> list[str]:
     # Zig's verbose "zig ld" is only a rendering of its internal Mach-O
     # linker. Do not feed it verbatim to lld. Retain target runtime archives
     # from the observed command and explicitly supply the bundled libSystem.
@@ -377,17 +411,24 @@ def build_macho_args(argv: list[str], target: Target, stage: Path, zig_lib: Path
     except (ValueError, IndexError) as e:
         raise RuntimeError("could not read Darwin deployment/SDK version") from e
     out_pos = argv.index("-o") + 1 if "-o" in argv else -1
+    replacements = seed_replacements(seed_obj, independent_obj)
+    replaced: Counter[Path] = Counter()
+    objects: list[str] = []
     archives: list[str] = []
     for i, arg in enumerate(argv):
         if i == out_pos or arg.startswith("-"):
             continue
         item = at_path(arg, stage)
-        if item == seed_obj:
+        if item in replacements:
+            objects.extend(map(str, replacements[item]))
+            replaced[item] += 1
             continue
         if item.is_file() and item.suffix in {".a", ".o", ".obj"}:
             archives.append(str(pack.copy(item)))
         elif item.is_file() and item.suffix not in {".tbd", ".dylib"}:
             raise RuntimeError(f"unexpected Darwin linker input: {item}")
+    if any(replaced[seed] != 1 for seed in replacements):
+        raise RuntimeError(f"expected one Darwin replacement for every seed object, got {dict(replaced)}")
     tbd = pack.copy(zig_lib / "libc" / "darwin" / "libSystem.tbd")
     pack.copy(zig_lib / "libc" / "darwin" / "SDKSettings.json")
     arch = "arm64" if target.arch == "aarch64" else "x86_64"
@@ -395,12 +436,46 @@ def build_macho_args(argv: list[str], target: Target, stage: Path, zig_lib: Path
         "-arch", arch, "-platform_version", "macos", minimum, sdk,
         "-dylib", "-install_name", "@rpath/" + output.name,
         "-adhoc_codesign", "-Z", "-syslibroot", str(pack.root),
-        "-o", str(output), str(independent_obj), str(tbd), *archives,
+        "-o", str(output), *objects, str(tbd), *archives,
     ]
 
 
 def record_path(path: Path, out: Path) -> str:
     return path.resolve().relative_to(out).as_posix()
+
+
+def project_include_args(source: Path, include_dirs: Sequence[Path]) -> list[str]:
+    # Source snapshots live in an isolated staging/output directory. Restore
+    # the original source directory's include lookup before shared -I paths.
+    directories = dict.fromkeys([source.parent, *include_dirs])
+    return [value for folder in directories for value in ("-I", str(folder))]
+
+
+def validate_cflags(flags: Sequence[str]) -> None:
+    # These are common C frontend flags, not another driver/link command.
+    # Keep target, SDK, output mode, LTO, and linker choice under probe control.
+    reserved = {
+        "-c", "-S", "-E", "-o", "-shared", "-dynamiclib", "-static",
+        "-target", "--target", "-resource-dir", "-isysroot", "--sysroot",
+        "-fsyntax-only", "-emit-llvm", "-save-temps", "-fno-integrated-as",
+        "-I", "-isystem", "-iquote", "-idirafter", "-include", "-imacros",
+        "-Xclang", "-Xlinker", "-L", "-l", "-flto",
+    }
+    prefixes = (
+        "--target=", "-target=", "-resource-dir=", "-isysroot", "--sysroot=",
+        "-fuse-ld=", "-Wl,", "-L", "-l", "-flto=", "-I", "-isystem",
+        "-iquote", "-idirafter", "-include", "-imacros", "@",
+    )
+    for flag in flags:
+        if (not flag.startswith("-") or any(ch.isspace() for ch in flag) or
+                flag in reserved or flag.startswith(prefixes)):
+            raise RuntimeError(f"unsupported --cflag={flag!r}; use a single C frontend flag and --include for include paths")
+
+
+def library_basename(value: str, target: Target) -> str:
+    if not re.fullmatch(r"[A-Za-z0-9_+.-]+", value) or value in {".", ".."}:
+        raise RuntimeError(f"invalid output basename: {value}")
+    return value if value.endswith(target.extension) else value + target.extension
 
 
 def main() -> int:
@@ -410,29 +485,56 @@ def main() -> int:
     parser.add_argument("--lld", required=True, help="Path to the LLD bin directory, generic lld, or correct flavor")
     parser.add_argument("--target", required=True, help="One of " + ", ".join(TARGETS))
     parser.add_argument("--out", required=True, type=Path, help="Per-target output directory (no spaces)")
-    parser.add_argument("--source", required=True, type=Path, help="Standalone C source file")
+    parser.add_argument("--source", required=True, action="append", type=Path,
+                        help="Project C translation unit (repeat for multiple units)")
+    parser.add_argument("--seed-source", type=Path,
+                        help="Optional independent known-good C seed that discovers the Zig target kit")
+    parser.add_argument("--include", action="append", default=[], type=Path,
+                        help="Project include directory (repeat as needed)")
+    parser.add_argument("--cflag", "--c-flag", action="append", default=[],
+                        help="Common project C frontend flag; repeat as --cflag=-DFOO=1")
+    parser.add_argument("--output-basename", "--name", default="libprobe",
+                        help="Output library basename, optionally including its target suffix")
+    parser.add_argument("--marker", default=None,
+                        help="Optional experiment marker recorded in summary.json")
     args = parser.parse_args()
     target_name = TARGET_ALIASES.get(args.target, args.target)
     if target_name not in TARGETS:
         parser.error(f"unsupported target: {args.target}")
     target = TARGETS[target_name]
     out = args.out.resolve()
-    source = args.source.resolve()
+    sources = [source.resolve() for source in args.source]
+    includes = [directory.resolve() for directory in args.include]
+    separate_seed = args.seed_source is not None
+    seed_inputs = [args.seed_source.resolve()] if separate_seed else sources
     zig = executable(args.zig)
     clang = executable(args.clang)
     lld = lld_command(args.lld, target)
     safe_trace_path(out)
     safe_trace_path(zig)
-    if not source.is_file():
-        raise RuntimeError(f"source does not exist: {source}")
+    for source in dict.fromkeys([*sources, *seed_inputs]):
+        if not source.is_file():
+            raise RuntimeError(f"source does not exist: {source}")
+        safe_trace_path(source)
+    for directory in includes:
+        if not directory.is_dir():
+            raise RuntimeError(f"include directory does not exist: {directory}")
+        safe_trace_path(directory)
+    if len(set(sources)) != len(sources):
+        raise RuntimeError("duplicate translation unit")
+    validate_cflags(args.cflag)
     out.mkdir(parents=True, exist_ok=True)
     if (out / "pack").exists() or (out / "summary.json").exists():
         raise RuntimeError(f"use a fresh output directory: {out}")
 
-    library_name = "libprobe" + target.extension
+    library_name = library_basename(args.output_basename, target)
     suffix = ".obj" if target.os == "windows" else ".o"
     output = out / library_name
-    independent_obj = out / ("independent" + suffix)
+    independent_objs = [
+        out / (("independent" if len(sources) == 1 else f"independent-{index:03d}") + suffix)
+        for index, _ in enumerate(sources)
+    ]
+    log_names = ["zig-includes.log"]
     with tempfile.TemporaryDirectory(prefix="stage-", dir=out) as temp:
         stage = Path(temp).resolve()
         safe_trace_path(stage)
@@ -447,54 +549,91 @@ def main() -> int:
             raise RuntimeError(f"invalid Clang resource directory: {clang_resource}")
         zig_lib, headers = discover_headers(zig, target, stage, env, out)
 
-        seed_source = stage / "seed.c"
-        shutil.copy2(source, seed_source)
-        seed_obj = stage / ("seed" + suffix)
+        seed_sources = []
+        seed_objs = []
         seed_output = stage / library_name
         common = ["-target", target.zig, "-mcpu=baseline", "-O2", "-fno-lto",
                   "-fno-sanitize=all", "-fno-stack-protector", "-s"]
         pic = [] if target.os == "windows" else ["-fPIC"]
-        seed_compile = run([str(zig), "cc", *common, *pic, "-std=c23", "-c", str(seed_source), "-lc",
-                            "-o", str(seed_obj)], stage, env, out / "zig-seed-compile.log")
-        if not seed_obj.is_file():
-            raise RuntimeError(f"Zig did not produce {seed_obj}")
-        seed_link = run([str(zig), "cc", *common, "-shared", str(seed_obj), "-lc",
+        seed_policies = []
+        seed_compile_commands = []
+        for index, original in enumerate(seed_inputs):
+            stem = "seed" if len(seed_inputs) == 1 else f"seed-{index:03d}"
+            seed_source = stage / (stem + ".c")
+            seed_obj = stage / (stem + suffix)
+            shutil.copy2(original, seed_source)
+            seed_sources.append(seed_source)
+            seed_objs.append(seed_obj)
+            # The optional separate seed is deliberately compiled with the
+            # original probe policy, not the project's build flags; it is
+            # used only to discover the SDK/link inputs.
+            seed_extra = [] if separate_seed else args.cflag
+            seed_includes = project_include_args(original, [] if separate_seed else includes)
+            name = "zig-seed-compile.log" if len(seed_inputs) == 1 else f"zig-seed-compile-{index:03d}.log"
+            log_names.append(name)
+            command = [str(zig), "cc", *common, *pic, "-std=c23", *seed_extra,
+                       *seed_includes, "-c", str(seed_source), "-lc", "-o", str(seed_obj)]
+            seed_compile = run(command, stage, env, out / name)
+            seed_compile_commands.append(command)
+            if not seed_obj.is_file():
+                raise RuntimeError(f"Zig did not produce {seed_obj}")
+            seed_compile_argv = source_command(seed_compile.stderr, seed_source, stage)
+            seed_policies.append(compile_policy(seed_compile_argv, target))
+        triple, policy = seed_policies[0]
+        if any(item != (triple, policy) for item in seed_policies):
+            raise RuntimeError("Zig produced inconsistent target policy across seed translation units")
+        log_names.append("zig-seed-link.log")
+        seed_link = run([str(zig), "cc", *common, "-shared", *map(str, seed_objs), "-lc",
                          "-o", str(seed_output)], stage, env, out / "zig-seed-link.log")
         if not seed_output.is_file():
             raise RuntimeError(f"Zig did not produce {seed_output}")
         shutil.copy2(seed_output, out / ("zig-reference-" + library_name))
 
-        seed_compile_argv = source_command(seed_compile.stderr, seed_source, stage)
-        triple, policy = compile_policy(seed_compile_argv, target)
-        seed_ld_argv = linker_command(seed_link.stderr, target, seed_obj, seed_output, stage)
+        seed_ld_argv = linker_command(seed_link.stderr, target, seed_objs, seed_output, stage)
         pack = Pack(out / "pack", [zig_lib, stage / "global-cache", stage / "local-cache"])
         if target.os == "macos":
             ld_args = build_macho_args(seed_ld_argv, target, stage, zig_lib,
-                                       seed_obj, independent_obj, output, pack)
+                                       seed_objs, independent_objs, output, pack)
         else:
-            ld_args = replay_elf_coff(seed_ld_argv, target, stage, seed_obj,
-                                      independent_obj, output, pack)
+            ld_args = replay_elf_coff(seed_ld_argv, target, stage, seed_objs,
+                                      independent_objs, output, pack)
         if str(stage) in "\n".join(ld_args):
             raise RuntimeError("relocated linker still references staging cache")
         # The independent phase must not be able to use the seed objects or
         # Zig cache. Delete the staging directory after all inputs are packed.
-        independent_source = out / "independent.c"
-        shutil.copy2(seed_source, independent_source)
+        independent_sources = []
+        for index, original in enumerate(sources):
+            if len(sources) == 1:
+                snapshot = out / "independent.c"
+            else:
+                snapshot = out / "independent-sources" / f"{index:03d}" / original.name
+                snapshot.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(original, snapshot)
+            independent_sources.append(snapshot)
         shutil.rmtree(stage)
         independent_env = {key: value for key, value in env.items()
                            if not key.startswith("ZIG_")}
         include_args = [value for folder in headers for value in ("-isystem", str(folder))]
         # Own Clang resource headers are version-matched to the independent
         # Clang; Zig's bundled lib/include is deliberately not added here.
-        cc = [str(clang), "--no-default-config", "-target", triple,
-              "-resource-dir", str(clang_resource), "-nostdinc",
-              "-isystem", str(clang_resource / "include"), *include_args,
-              *policy, "-std=c23", "-O2", "-fno-lto", "-fno-sanitize=all", "-fno-stack-protector",
-              *pic, "-c", str(independent_source), "-o", str(independent_obj)]
-        run(cc, out, independent_env, out / "independent-clang.log")
-        if not independent_obj.is_file():
-            raise RuntimeError(f"independent Clang did not produce {independent_obj}")
+        independent_compile_commands = []
+        for index, (original, independent_source, independent_obj) in enumerate(
+            zip(sources, independent_sources, independent_objs)
+        ):
+            cc = [str(clang), "--no-default-config", "-target", triple,
+                  "-resource-dir", str(clang_resource), "-nostdinc",
+                  "-isystem", str(clang_resource / "include"), *include_args,
+                  *policy, "-std=c23", "-O2", "-fno-lto", "-fno-sanitize=all", "-fno-stack-protector",
+                  *pic, *args.cflag, *project_include_args(original, includes),
+                  "-c", str(independent_source), "-o", str(independent_obj)]
+            name = "independent-clang.log" if len(sources) == 1 else f"independent-clang-{index:03d}.log"
+            log_names.append(name)
+            run(cc, out, independent_env, out / name)
+            independent_compile_commands.append(cc)
+            if not independent_obj.is_file():
+                raise RuntimeError(f"independent Clang did not produce {independent_obj}")
         # LLD receives argv directly, with every seed file rewritten to the pack.
+        log_names.append("independent-link.log")
         run([*lld, *ld_args], out, independent_env, out / "independent-link.log")
         if not output.is_file():
             raise RuntimeError(f"independent LLD did not produce {output}")
@@ -509,6 +648,7 @@ def main() -> int:
         ]
         summary = {
             "status": "linked",
+            "marker": args.marker,
             "target": target_name,
             "zig_target": target.zig,
             "clang_target": triple,
@@ -518,17 +658,32 @@ def main() -> int:
             "artifact": record_path(output, out),
             "artifact_bytes": output.stat().st_size,
             "reference_artifact": "zig-reference-" + library_name,
-            "object": record_path(independent_obj, out),
+            "object": record_path(independent_objs[0], out) if len(sources) == 1 else None,
+            "objects": [record_path(path, out) for path in independent_objs],
+            "sources": [
+                {
+                    "original": str(original),
+                    "snapshot": record_path(snapshot, out),
+                    "sha256": hashlib.sha256(snapshot.read_bytes()).hexdigest(),
+                    "object": record_path(obj, out),
+                }
+                for original, snapshot, obj in zip(sources, independent_sources, independent_objs)
+            ],
+            "seed_sources": [str(path) for path in seed_inputs],
+            "separate_seed": separate_seed,
+            "project_include_directories": [str(path) for path in includes],
+            "project_cflags": args.cflag,
             "include_directories": [record_path(path, out) for path in headers],
             "compile_policy": policy,
-            "independent_compile_args": cc,
+            "seed_compile_commands": seed_compile_commands,
+            "independent_compile_args": independent_compile_commands[0] if len(sources) == 1 else None,
+            "independent_compile_commands": independent_compile_commands,
             "seed_cache_deleted_before_independent_build": True,
             "seed_link_args": seed_ld_argv,
             "independent_link_args": ld_args,
             "packed_runtime_files": files,
             "pack_bytes": sum(path.stat().st_size for path in (out / "pack").rglob("*") if path.is_file()),
-            "logs": ["zig-includes.log", "zig-seed-compile.log", "zig-seed-link.log",
-                     "independent-clang.log", "independent-link.log"],
+            "logs": log_names,
             "limitations": ["external CLI feasibility probe; no JNI/in-process implementation",
                             "target-machine loading and symbol/version checks are separate",
                             "link-time glibc stubs must never be installed as runtime libc"],

@@ -107,3 +107,30 @@ Relevant source anchors:
 - [Zig Clang arguments](https://github.com/ziglang/zig/blob/0.15.2/src/Compilation.zig#L6922-L6998)
 - [Zig LLD driver arguments](https://github.com/ziglang/zig/blob/0.15.2/src/link/Lld.zig)
 - [Zig glibc stubs](https://github.com/ziglang/zig/blob/0.15.2/src/libs/glibc.zig)
+
+## Actual GDCC-generated GDExtension experiment
+
+The additional [GDCC workflow](../.github/workflows/clang-zig-gdcc.yml) tests the
+real generated fixture already checked into this repository, not a handwritten
+GDExtension. Its provenance is documented in [vendor/README.md](../vendor/README.md).
+The original fixture and Godot test script are left unchanged.
+
+The small C probe is used only by Zig to generate the target resources.
+Independent Clang then compiles the five real translation units (entry,
+Godot binding, minicoro, coroutine runtime and HRX), and LLD replaces the one
+seed object in the link plan with the five independent objects. The artifact
+must export `gdextension_entry`; it is **not** invoked with ctypes.
+
+The native Godot job downloads the SHA-256-verified official Godot 4.5.2
+release for the actual runner architecture, stages the existing Godot
+project with an explicit six-platform GDExtension mapping, and runs
+`godot/run.gd`. Success requires a zero exit code and all four markers:
+
+- `GDCC_CASE_PASS::value=42`
+- `GDCC_CASE_PASS::value=ARM64`
+- `GDCC_CASE_PASS::value=true`
+- `GDCC_PROJECT_PASS`
+
+This is a real integration test of one checked-in GDCC-generated project,
+using non-LTO C23 code at O2. It does not yet prove complete GDCC coverage,
+JNI integration or hot-reload parity.

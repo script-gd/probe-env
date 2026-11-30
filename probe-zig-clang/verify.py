@@ -1,8 +1,10 @@
 #!/usr/bin/env python3
 """Inspect a probe DSO on any host; execute it only on a matching native host.
 
-Static inspection requires llvm-readobj.  Native runners can omit it: the
-portable binary-header checks and a real ctypes symbol lookup/call still run.
+Static inspection requires llvm-readobj and supports arbitrary C function
+exports via --symbol. Native runners can omit llvm-readobj when running the
+standard probe: the portable binary-header checks and a real ctypes symbol
+lookup/call still run. --load is restricted to the standard int(int) probe.
 Only run --load on trusted probe artifacts produced by this experiment.
 """
 
@@ -125,13 +127,14 @@ def field(block: str, name: str) -> str:
     return match.group(1).strip() if match else ""
 
 
-def elf_metadata(report: str, glibc_version: tuple[int, ...] | None) -> dict:
+def elf_metadata(report: str, glibc_version: tuple[int, ...] | None,
+                 export_symbol: str = SYMBOL) -> dict:
     dynsym = blocks(report, "DynamicSymbols", "[", "]")
     require(len(dynsym) == 1, "llvm-readobj did not report exactly one ELF dynamic symbol table")
     for symbol in blocks(dynsym[0], "Symbol"):
         name = re.sub(r"\s+\((?:0x[0-9a-fA-F]+|\d+)\)$", "", field(symbol, "Name"))
         section = field(symbol, "Section")
-        if (name == SYMBOL or name.startswith(SYMBOL + "@@")) and (
+        if (name == export_symbol or name.startswith(export_symbol + "@@")) and (
             field(symbol, "Binding").split(" ", 1)[0] in ("Global", "Weak")
             and field(symbol, "Type").split(" ", 1)[0] in ("Function", "GNU_IFunc")
             and section and not re.match(r"(?:Undefined|UND|SHN_UNDEF)(?:\s|$)", section)
@@ -139,24 +142,30 @@ def elf_metadata(report: str, glibc_version: tuple[int, ...] | None) -> dict:
         ):
             break
     else:
-        raise VerificationError(f"ELF .dynsym does not define exported function {SYMBOL}")
+        raise VerificationError(f"ELF .dynsym does not define exported function {export_symbol}")
 
     library_lists = blocks(report, "NeededLibraries", "[", "]")
     require(len(library_lists) == 1, "missing ELF NeededLibraries report")
     needed = [s.strip() for s in library_lists[0].splitlines() if s.strip()]
     requirements = []
-    for section in blocks(report, "VersionRequirements", "[", "]"):
-        for dependency in blocks(section, "Dependency"):
-            library = field(dependency, "FileName")
-            for entry in blocks(dependency, "Entry"):
-                if library and field(entry, "Name"):
-                    requirements.append({"library": library, "version": field(entry, "Name")})
+    version_sections = blocks(report, "VersionRequirements", "[", "]")
+    require(len(version_sections) == 1, "missing ELF VersionRequirements report")
+    for dependency in blocks(version_sections[0], "Dependency"):
+        library = field(dependency, "FileName")
+        entries = blocks(dependency, "Entry")
+        require(bool(library) and bool(field(dependency, "Count"))
+                and len(entries) == int(field(dependency, "Count")),
+                "incomplete ELF version dependency report")
+        for entry in entries:
+            version_name = field(entry, "Name")
+            require(bool(version_name), "missing ELF version requirement name")
+            requirements.append({"library": library, "version": version_name})
     glibc = []
     for requirement in requirements:
         match = re.fullmatch(r"GLIBC_(\d+(?:\.\d+)+)", requirement["version"])
         if match:
             glibc.append(tuple(map(int, match.group(1).split("."))))
-    if glibc_version is not None:
+    if glibc_version is not None and export_symbol == SYMBOL:
         require(any(name == "libc.so.6" for name in needed) and bool(glibc),
                 "fixture must have an actual libc.so.6 dependency and numeric GLIBC version requirements")
     # Compare numeric components, not strings (2.9 < 2.28). GLIBC_PRIVATE or
@@ -173,11 +182,11 @@ def elf_metadata(report: str, glibc_version: tuple[int, ...] | None) -> dict:
     }
 
 
-def coff_metadata(report: str) -> dict:
+def coff_metadata(report: str, export_symbol: str = SYMBOL) -> dict:
     exports = blocks(report, "Export")
-    require(any(field(b, "Name") == SYMBOL and field(b, "RVA") and not field(b, "ForwardedTo")
+    require(any(field(b, "Name") == export_symbol and field(b, "RVA") and not field(b, "ForwardedTo")
                 and int(field(b, "RVA"), 0) != 0 for b in exports),
-            f"DLL export table does not define {SYMBOL}")
+            f"DLL export table does not define {export_symbol}")
     return {
         "imports": [field(b, "Name") for b in blocks(report, "Import")],
         "delay_imports": [field(b, "Name") for b in blocks(report, "DelayImport")],
@@ -233,7 +242,7 @@ def trie_has_export(trie: bytes, name: bytes) -> bool:
     raise VerificationError("cyclic Mach-O export trie")
 
 
-def macho_metadata(data: bytes) -> dict:
+def macho_metadata(data: bytes, export_symbol: str = SYMBOL) -> dict:
     # llvm-readobj --needed-libs includes LC_ID_DYLIB among dependencies and
     # has no export-trie dumper. Parse the load commands directly to avoid
     # calling a local/non-exported Mach-O symtab entry an exported function.
@@ -273,14 +282,14 @@ def macho_metadata(data: bytes) -> dict:
     found = False
     for off, size in set(export_ranges):
         require(off + size <= len(data), "invalid Mach-O export trie range")
-        if size and trie_has_export(data[off:off + size], b"_" + SYMBOL.encode("ascii")):
+        if size and trie_has_export(data[off:off + size], b"_" + export_symbol.encode("ascii")):
             found = True
-    require(found, f"Mach-O dyld export trie does not define _{SYMBOL}")
+    require(found, f"Mach-O dyld export trie does not define _{export_symbol}")
     return {"install_name": install_name, "needed_libraries": dependencies, "rpaths": rpaths}
 
 
 def inspect(readobj: str, path: Path, data: bytes, arch: str, os_name: str,
-            glibc_version: tuple[int, ...] | None) -> dict:
+            glibc_version: tuple[int, ...] | None, export_symbol: str = SYMBOL) -> dict:
     flags = ["--file-header"]
     if os_name == "linux":
         flags += ["--elf-output-style=LLVM", "--dyn-symbols", "--needed-libs", "--version-info"]
@@ -301,11 +310,11 @@ def inspect(readobj: str, path: Path, data: bytes, arch: str, os_name: str,
     require(len(arches) == 1 and ARCHES.get(arches[0].lower()) == arch,
             f"incorrect llvm-readobj architecture: {arches}")
     if os_name == "linux":
-        metadata = elf_metadata(report, glibc_version)
+        metadata = elf_metadata(report, glibc_version, export_symbol)
     elif os_name == "windows":
-        metadata = coff_metadata(report)
+        metadata = coff_metadata(report, export_symbol)
     else:
-        metadata = macho_metadata(data)
+        metadata = macho_metadata(data, export_symbol)
         # Preserve actual deployment-load-command information for review.
         metadata["llvm_readobj_version_min"] = "\n".join(
             line for line in report.splitlines() if re.search(r"\b(?:VersionMin|MinOS|SDK|Platform|Version|Cmd)\b", line)
@@ -337,9 +346,15 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--library", type=Path, required=True)
     parser.add_argument("--target", required=True, help="Zig target triple, optionally versioned")
+    parser.add_argument("--symbol", default=SYMBOL,
+                        help=f"C function export to inspect (default: {SYMBOL}; static only for other symbols)")
     parser.add_argument("--llvm-readobj", help="llvm-readobj executable; required without --load")
     parser.add_argument("--load", action="store_true", help="execute the probe on a matching native host")
     args = parser.parse_args()
+    if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", args.symbol):
+        parser.error("--symbol expects a C identifier (without Mach-O's ABI-added underscore)")
+    if args.load and args.symbol != SYMBOL:
+        parser.error(f"--load can only call the int(int) fixture {SYMBOL}; use static inspection for --symbol {args.symbol}")
     if not args.llvm_readobj and not args.load:
         parser.error("--llvm-readobj is required for static-only verification")
     try:
@@ -352,13 +367,13 @@ def main() -> int:
         check_binary_header(data, arch, os_name)
         report = {
             "library": str(library), "target": args.target, "format": FORMATS[os_name],
-            "architecture": arch, "size_bytes": len(data), "export": SYMBOL,
+            "architecture": arch, "size_bytes": len(data), "export": args.symbol,
             "static_inspector": "llvm-readobj" if args.llvm_readobj else "portable header + native symbol lookup",
         }
         if args.llvm_readobj:
-            report.update(inspect(args.llvm_readobj, library, data, arch, os_name, glibc_version))
+            report.update(inspect(args.llvm_readobj, library, data, arch, os_name, glibc_version, args.symbol))
         elif os_name == "macos":
-            report.update(macho_metadata(data))
+            report.update(macho_metadata(data, args.symbol))
         if args.load:
             report["native_load"] = {"status": "passed", "calls": native_load(library)}
         else:
