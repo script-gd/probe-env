@@ -141,14 +141,21 @@ jobs:
 
       - name: Configure JNI bridge against static official LLVM libraries
         run: |
+          # VS2026's current MSVC STL requires Clang >=22; use the runner's
+          # native MSVC build compiler/CRT instead of forcing LLVM20's
+          # executable compiler on this one bridge TU. The embedded libraries
+          # and runtime CLI reference tools remain exactly LLVM 20.1.8.
+          $cl = (Get-Command cl.exe -ErrorAction Stop).Source
+          $link = (Get-Command link.exe -ErrorAction Stop).Source
+          $lib = (Get-Command lib.exe -ErrorAction Stop).Source
           $flags = @(
             '-DCMAKE_BUILD_TYPE=Release',
             '-DGDCC_JNI_STATIC_LLVM=ON',
             '-DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreaded',
-            "-DCMAKE_C_COMPILER=$env:LLVM_DEV_ROOT/bin/clang-cl.exe",
-            "-DCMAKE_CXX_COMPILER=$env:LLVM_DEV_ROOT/bin/clang-cl.exe",
-            "-DCMAKE_LINKER=$env:LLVM_DEV_ROOT/bin/lld-link.exe",
-            "-DCMAKE_AR=$env:LLVM_DEV_ROOT/bin/llvm-lib.exe",
+            "-DCMAKE_C_COMPILER=$cl",
+            "-DCMAKE_CXX_COMPILER=$cl",
+            "-DCMAKE_LINKER=$link",
+            "-DCMAKE_AR=$lib",
             "-DLLVM_DIR=$env:LLVM_DEV_ROOT/lib/cmake/llvm",
             "-DClang_DIR=$env:LLVM_DEV_ROOT/lib/cmake/clang",
             "-DLLD_DIR=$env:LLVM_DEV_ROOT/lib/cmake/lld",
