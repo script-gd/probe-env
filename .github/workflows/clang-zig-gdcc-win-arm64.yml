@@ -1,0 +1,156 @@
+name: GDCC Windows ARM64 portability control (staged fixture)
+
+on:
+  push:
+    branches:
+      - probe-clang-zig-cross
+    paths:
+      - 'probes/clang_zig_prepare_win_arm64_fixture.py'
+      - '.github/workflows/clang-zig-gdcc-win-arm64.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  cross-build:
+    name: GDCC portability-control cross-build ${{ matrix.id }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - id: windows-arm64
+            target: aarch64-windows-gnu
+            extension: dll
+    steps:
+      - uses: actions/checkout@v5
+      - name: Validate trace relocation and target parsing
+        run: python3 -m unittest discover -s probe-zig-clang -p 'test_*.py' -v
+      - name: Install standalone Clang, LLD and LLVM inspection tools
+        shell: bash
+        run: |
+          set -euxo pipefail
+          curl -fsSL --retry 3 https://apt.llvm.org/llvm-snapshot.gpg.key |
+            sudo gpg --dearmor --yes -o /usr/share/keyrings/apt-llvm.gpg
+          echo 'deb [signed-by=/usr/share/keyrings/apt-llvm.gpg] https://apt.llvm.org/noble/ llvm-toolchain-noble-20 main' |
+            sudo tee /etc/apt/sources.list.d/llvm-20.list
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends clang-20 lld-20 llvm-20
+          /usr/lib/llvm-20/bin/clang --version
+          /usr/lib/llvm-20/bin/ld.lld --version
+          test -x /usr/lib/llvm-20/bin/lld-link
+          test -x /usr/lib/llvm-20/bin/ld64.lld
+      - name: Install pinned Zig 0.15.2
+        shell: bash
+        run: |
+          set -euxo pipefail
+          mkdir -p "$RUNNER_TEMP/zig-tools"
+          archive="$RUNNER_TEMP/zig-tools/zig.tar.xz"
+          # Match the checksum in Zig's official download index.
+          curl -fsSL --retry 3 https://ziglang.org/download/index.json -o "$RUNNER_TEMP/zig-tools/index.json"
+          checksum="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["0.15.2"]["x86_64-linux"]["shasum"])' "$RUNNER_TEMP/zig-tools/index.json")"
+          curl -fL --retry 3 https://ziglang.org/download/0.15.2/zig-x86_64-linux-0.15.2.tar.xz -o "$archive"
+          printf '%s  %s\n' "$checksum" "$archive" | sha256sum -c -
+          tar -xf "$archive" -C "$RUNNER_TEMP/zig-tools"
+          echo "ZIG=$RUNNER_TEMP/zig-tools/zig-x86_64-linux-0.15.2/zig" >> "$GITHUB_ENV"
+      - name: Stage a copy with the isolated Windows ARM64 assembly portability fix
+        run: python3 probes/clang_zig_prepare_win_arm64_fixture.py --fixture fixture --out build/gdcc-win-arm64-fixture
+      - name: Compile staged GDCC fixture with independent Clang/LLD
+        shell: bash
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          set -euxo pipefail
+          "$ZIG" version
+          args=(
+            --zig "$ZIG"
+            --clang /usr/lib/llvm-20/bin/clang
+            --lld /usr/lib/llvm-20/bin
+            --target "$TARGET"
+            --seed-source probe-zig-clang/probe.c
+            --source build/gdcc-win-arm64-fixture/entry.c
+            --source build/gdcc-win-arm64-fixture/include/godot/godot_binding.c
+            --source build/gdcc-win-arm64-fixture/include/gdcc/minicoro.c
+            --source build/gdcc-win-arm64-fixture/include/gdcc/gdcc_coroutine.c
+            --source build/gdcc-win-arm64-fixture/include/gdcc/gdcc_hrx.c
+            --include build/gdcc-win-arm64-fixture
+            --include build/gdcc-win-arm64-fixture/include/gdcc
+            --include build/gdcc-win-arm64-fixture/include/godot
+            --cflag=-Wno-macro-redefined
+            --cflag=-Wno-pointer-sign
+            --output-basename libgdcc_probe
+            --marker GDCC_PROJECT_PASS
+            --out "$PWD/build/clang-zig-gdcc-win-arm64"
+          )
+          if [[ "$TARGET" == *-linux-* ]]; then
+            args+=(--cflag=-D_DEFAULT_SOURCE=1)
+          elif [[ "$TARGET" == *-macos* ]]; then
+            args+=(--cflag=-D_DARWIN_C_SOURCE=1)
+          fi
+          python3 probe-zig-clang/extract_and_link.py "${args[@]}"
+      - name: Inspect architecture, exports and dependencies
+        shell: bash
+        env:
+          TARGET: ${{ matrix.target }}
+          EXTENSION: ${{ matrix.extension }}
+        run: |
+          set -euxo pipefail
+          python3 probe-zig-clang/verify.py \
+            --library "build/clang-zig-gdcc-win-arm64/libgdcc_probe.$EXTENSION" \
+            --target "$TARGET" \
+            --symbol gdextension_entry \
+            --llvm-readobj /usr/lib/llvm-20/bin/llvm-readobj |
+            tee build/clang-zig-gdcc-win-arm64/inspection.log
+      - name: Upload only final compatibility test library
+        uses: actions/upload-artifact@v6
+        with:
+          name: gdcc-win-arm64-compat-binary-${{ matrix.id }}
+          path: build/clang-zig-gdcc-win-arm64/libgdcc_probe.${{ matrix.extension }}
+          if-no-files-found: error
+      - name: Upload build evidence (not Zig SDK or linker stubs)
+        if: always()
+        uses: actions/upload-artifact@v6
+        with:
+          name: gdcc-win-arm64-compat-build-evidence-${{ matrix.id }}
+          path: |
+            build/clang-zig-gdcc-win-arm64/*.log
+            build/clang-zig-gdcc-win-arm64/*.json
+          if-no-files-found: warn
+
+  native-load:
+    name: Native Godot compatibility control ${{ matrix.id }}
+    needs: cross-build
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - id: windows-arm64
+            target: aarch64-windows-gnu
+            runner: windows-11-arm
+            architecture: arm64
+            extension: dll
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.13'
+          architecture: ${{ matrix.architecture }}
+      - uses: actions/download-artifact@v5
+        with:
+          name: gdcc-win-arm64-compat-binary-${{ matrix.id }}
+          path: loaded-library
+      - name: Run the actual generated extension in pinned native Godot
+        run: python probe-zig-clang/run_godot.py --library loaded-library/libgdcc_probe.${{ matrix.extension }} --target ${{ matrix.target }} --project godot --work build/gdcc-godot-run
+      - name: Upload Godot execution evidence
+        if: always()
+        uses: actions/upload-artifact@v6
+        with:
+          name: gdcc-win-arm64-compat-native-evidence-${{ matrix.id }}
+          path: |
+            build/gdcc-godot-run/*.log
+            build/gdcc-godot-run/*.json
+          if-no-files-found: warn
