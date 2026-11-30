@@ -1,0 +1,232 @@
+name: GDCC JNI patched macOS 26 ARM64 runner fallback
+
+on:
+  push:
+    branches:
+      - probe-clang-zig-cross
+    paths:
+      - '.github/workflows/clang-lld-jni-patched-macos26-arm64.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: clang-lld-jni-patched-macos26-arm64-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  patched-static-jni-macos:
+    name: ${{ matrix.host }} JDK 25, patched static LLVM 20.1.8
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - host: macos-arm64
+            runner: macos-26
+            architecture: arm64
+            cmake_arch: arm64
+    env:
+      MACOSX_DEPLOYMENT_TARGET: '11.0'
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-java@v5
+        with:
+          java-version: '25'
+          distribution: temurin
+          architecture: ${{ matrix.architecture }}
+
+      # The conda-forge 20.1.8 development packages supply native headers,
+      # tools and static component archives on both Darwin architectures.
+      # Do not use the monolithic shared LLVM/clang-cpp for the JNI DLL.
+      - name: Install native LLVM 20.1.8 static development packages
+        uses: mamba-org/setup-micromamba@v3
+        with:
+          environment-name: gdcc-patched-llvm20
+          create-args: >-
+            clang=20.1.8=default_*
+            clangxx=20.1.8=default_*
+            clangdev=20.1.8=default_*
+            llvmdev=20.1.8
+            llvm-tools=20.1.8
+            lld=20.1.8
+            libxml2-devel
+            zlib
+            zstd
+            cmake
+            ninja
+            python=3.13
+          init-shell: none
+          cache-environment: false
+
+      - name: Verify native JDK, LLVM, archives and Xcode SDK
+        shell: micromamba-shell {0}
+        run: |
+          set -euxo pipefail
+          export SDKROOT="$(xcrun --sdk macosx --show-sdk-path)"
+          {
+            uname -a
+            sw_vers
+            xcode-select -p
+            xcrun --sdk macosx --show-sdk-path
+            xcrun --sdk macosx --show-sdk-version
+            file "$JAVA_HOME/bin/java"
+            java -version
+            javac -version
+            python -c 'import sys; print(sys.executable, sys.version)'
+            "$CONDA_PREFIX/bin/llvm-config" --version
+            "$CONDA_PREFIX/bin/llvm-config" --libdir
+            "$CONDA_PREFIX/bin/llvm-config" --includedir
+            "$CONDA_PREFIX/bin/llvm-config" --link-static --system-libs all
+            "$CONDA_PREFIX/bin/clang" --version
+            "$CONDA_PREFIX/bin/clang++" --version
+            "$CONDA_PREFIX/bin/ld.lld" --version
+            micromamba list
+            ls -lh "$CONDA_PREFIX/lib/libLLVMSupport.a"
+            ls -lh "$CONDA_PREFIX/lib/libclangFrontend.a"
+            for component in ELF COFF MinGW MachO Common; do
+              ls -lh "$CONDA_PREFIX/lib/liblld${component}.a"
+            done
+            python - "${{ matrix.host }}" <<'PY'
+          import os, sys
+          from pathlib import Path
+          sys.path.insert(0, "probe-zig-clang")
+          from setup_matrix_tools import host_check, native_binary
+          host = sys.argv[1]
+          host_check(host)
+          for executable in ("java", "javac"):
+              native_binary((Path(os.environ["JAVA_HOME"]) / "bin" / executable).resolve(), host)
+          if (Path(os.environ["CONDA_PREFIX"]) / "bin" / "llvm-config").is_file():
+              native_binary((Path(os.environ["CONDA_PREFIX"]) / "bin" / "llvm-config").resolve(), host)
+          PY
+          } 2>&1 | tee patched-environment.log
+
+      - name: Recompile only three patched LLVM Support translation units
+        shell: micromamba-shell {0}
+        run: |
+          set -euxo pipefail
+          export SDKROOT="$(xcrun --sdk macosx --show-sdk-path)"
+          python -u probe-clang-jni/build_patched_support_macos.py \
+            --llvm-bin "$CONDA_PREFIX/bin" --out patched-support \
+            --sdk "$SDKROOT" \
+            2>&1 | tee patched-support-build.log
+          test -f patched-support/libLLVMSupport.a
+          test -f patched-support/metadata.json
+
+      - name: Install and verify native Zig and standalone LLVM
+        shell: micromamba-shell {0}
+        run: |
+          set -euxo pipefail
+          python probe-zig-clang/setup_matrix_tools.py \
+            --host "${{ matrix.host }}" --llvm-bin "$CONDA_PREFIX/bin" \
+            --work matrix-tools --out matrix-tools.json
+
+      - name: Configure JNI bridge against patched static Support archive
+        shell: micromamba-shell {0}
+        run: |
+          set -euxo pipefail
+          export SDKROOT="$(xcrun --sdk macosx --show-sdk-path)"
+          cmake -S probe-clang-jni -B build-jni-patched -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_C_COMPILER="$CONDA_PREFIX/bin/clang" \
+            -DCMAKE_CXX_COMPILER="$CONDA_PREFIX/bin/clang++" \
+            -DCMAKE_OSX_ARCHITECTURES="${{ matrix.cmake_arch }}" \
+            -DCMAKE_OSX_SYSROOT="$SDKROOT" \
+            -DCMAKE_OSX_DEPLOYMENT_TARGET="$MACOSX_DEPLOYMENT_TARGET" \
+            -DCMAKE_PREFIX_PATH="$CONDA_PREFIX" \
+            -DCMAKE_BUILD_RPATH="$CONDA_PREFIX/lib" \
+            -DCMAKE_SHARED_LINKER_FLAGS="-L$CONDA_PREFIX/lib" \
+            -DLLVM_DIR="$CONDA_PREFIX/lib/cmake/llvm" \
+            -DClang_DIR="$CONDA_PREFIX/lib/cmake/clang" \
+            -DLLD_DIR="$CONDA_PREFIX/lib/cmake/lld" \
+            -DGDCC_JNI_STATIC_LLVM=ON \
+            -DGDCC_JNI_PATCHED_SUPPORT="$PWD/patched-support/libLLVMSupport.a" \
+            2>&1 | tee patched-cmake.log
+
+      - name: Build native JNI dylib and verify patched archive and dependencies
+        shell: micromamba-shell {0}
+        run: |
+          set -euxo pipefail
+          export SDKROOT="$(xcrun --sdk macosx --show-sdk-path)"
+          cmake --build build-jni-patched --verbose --parallel 2 2>&1 | tee patched-jni-build.log
+          library=build-jni-patched/lib/libgdcc_jni_probe.dylib
+          test -f "$library"
+          codesign --force --sign - "$library"
+          test "$(lipo -archs "$library")" = "${{ matrix.cmake_arch }}"
+          {
+            file "$library"
+            ls -lh "$library"
+            shasum -a 256 "$library"
+            codesign --verify --strict --verbose=2 "$library"
+            otool -L "$library"
+            otool -hv "$library"
+            "$CONDA_PREFIX/bin/llvm-nm" --defined-only --demangle "$library" |
+              grep -E 'llvm::CrashRecoveryContext::(Enable|HandleExit)\(|llvm::sys::PrintStackTraceOnErrorSignal\(|llvm::sys::Process::PreventCoreFiles\(|Java_Probe_invoke'
+          } 2>&1 | tee patched-native-library.log
+          test -f build-jni-patched/jni-link.map
+          python - <<'PY' | tee patched-link-members.log
+          import json
+          from pathlib import Path
+          metadata = json.loads(Path("patched-support/metadata.json").read_text())
+          tokens = {
+              "patched-support/libLLVMSupport.a(" + record["member"] + ")": []
+              for record in metadata["replaced_members"]
+          }
+          with Path("build-jni-patched/jni-link.map").open(errors="replace") as stream:
+              for line in stream:
+                  for token, matches in tokens.items():
+                      if len(matches) < 5 and token in line:
+                          matches.append(line.rstrip())
+          for token, matches in tokens.items():
+              if not matches:
+                  raise RuntimeError(f"Patched Support object missing from link map: {token}")
+              print(*matches, sep="\n")
+          PY
+          if otool -L "$library" | grep -iE 'lib(LLVM|clang|lld)[^[:space:]]*\.dylib'; then
+            echo '::error::Static patched JNI dylib must not depend on shared LLVM, Clang or LLD'
+            exit 1
+          fi
+          "$CONDA_PREFIX/bin/llvm-nm" --defined-only --extern-only "$library" | grep -E '[[:space:]]_?Java_Probe_invoke$'
+
+      - name: Verify patched JNI six targets with JIT, GC and strict signal cleanliness
+        shell: micromamba-shell {0}
+        run: |
+          set -euxo pipefail
+          ulimit -c 0
+          python -u probe-clang-jni/run_jni_probe.py \
+            --native-lib build-jni-patched/lib/libgdcc_jni_probe.dylib \
+            --tools matrix-tools.json --out jni-patched-results \
+            --require-signal-clean --jit --repeat 20 \
+            2>&1 | tee patched-jni-run.log
+
+      - name: Upload JNI-generated target libraries
+        if: always()
+        uses: actions/upload-artifact@v6
+        with:
+          name: patched-jni-generated-${{ matrix.host }}
+          path: |
+            jni-patched-results/linux-*/*.so
+            jni-patched-results/windows-*/*.dll
+            jni-patched-results/macos-*/*.dylib
+          if-no-files-found: warn
+
+      - name: Upload archive metadata, build logs, Java and signal evidence
+        if: always()
+        uses: actions/upload-artifact@v6
+        with:
+          name: clang-lld-jni-patched-${{ matrix.host }}-evidence
+          path: |
+            patched-*.log
+            patched-support/metadata.json
+            patched-support/config-only/CMakeFiles/CMakeConfigureLog.yaml
+            matrix-tools.json
+            jni-patched-results/**/*.json
+            jni-patched-results/**/*.log
+            jni-patched-results/**/*.txt
+            jni-patched-results/**/protocol.tsv
+            **/hs_err_pid*.log
+            build-jni-patched/CMakeFiles/CMakeConfigureLog.yaml
+            build-jni-patched/CMakeCache.txt
+          if-no-files-found: warn
