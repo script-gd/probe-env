@@ -1,0 +1,209 @@
+name: GDCC cross-compile all six hosts to all six targets
+
+on:
+  push:
+    branches:
+      - probe-clang-zig-cross
+    paths:
+      - '.github/workflows/clang-zig-all-hosts.yml'
+      - 'probe-zig-clang/**'
+      - 'probes/clang_zig_prepare_win_arm64_fixture.py'
+      - 'probes/clang_zig_win_arm64_runtime.c'
+      - 'fixture/**'
+      - 'godot/**'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+concurrency:
+  group: clang-zig-all-hosts-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  host-build:
+    name: Build six GDCC targets from ${{ matrix.id }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 35
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - id: linux-x64
+            runner: ubuntu-24.04
+            architecture: x64
+          - id: linux-arm64
+            runner: ubuntu-24.04-arm
+            architecture: arm64
+          - id: windows-x64
+            runner: windows-2025
+            architecture: x64
+          - id: windows-arm64
+            runner: windows-11-arm
+            architecture: arm64
+          - id: macos-x64
+            runner: macos-15-intel
+            architecture: x64
+          - id: macos-arm64
+            runner: macos-15
+            architecture: arm64
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.13'
+          architecture: ${{ matrix.architecture }}
+      - name: Test trace replay and multi-TU expansion
+        run: python -m unittest discover -s probe-zig-clang -p 'test_*.py' -v
+
+      - name: Install standalone LLVM 20 on Linux
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          set -euxo pipefail
+          curl -fsSL --retry 3 https://apt.llvm.org/llvm-snapshot.gpg.key |
+            sudo gpg --dearmor --yes -o /usr/share/keyrings/apt-llvm.gpg
+          echo 'deb [signed-by=/usr/share/keyrings/apt-llvm.gpg] https://apt.llvm.org/noble/ llvm-toolchain-noble-20 main' |
+            sudo tee /etc/apt/sources.list.d/llvm-20.list
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends clang-20 lld-20 llvm-20
+          python probe-zig-clang/setup_matrix_tools.py --host "${{ matrix.id }}" --llvm-bin /usr/lib/llvm-20/bin --work matrix-tools --out matrix-tools.json
+
+      # Conda-forge publishes 20.1.8 for both Darwin host architectures.
+      # LLVM's 20.1.8 official release has no macOS Intel archive.
+      - name: Install native LLVM 20 on macOS
+        if: runner.os == 'macOS'
+        uses: mamba-org/setup-micromamba@v3
+        with:
+          environment-name: gdcc-llvm20
+          create-args: >-
+            clang=20.1.8
+            lld=20.1.8
+            llvm-tools=20.1.8
+            python=3.13
+          init-shell: none
+          cache-environment: false
+      - name: Discover standalone macOS LLVM and install pinned Zig
+        if: runner.os == 'macOS'
+        shell: micromamba-shell {0}
+        run: |
+          python probe-zig-clang/setup_matrix_tools.py --host "${{ matrix.id }}" --llvm-bin "$CONDA_PREFIX/bin" --work matrix-tools --out matrix-tools.json
+
+      - name: Discover or install native Windows LLVM and pinned Zig
+        if: runner.os == 'Windows'
+        run: python probe-zig-clang/setup_matrix_tools.py --host ${{ matrix.id }} --work matrix-tools --out matrix-tools.json
+
+      - name: Compile and link real fixture for all targets
+        run: python probe-zig-clang/run_cross_matrix.py --host ${{ matrix.id }} --tools matrix-tools.json --out bmx
+
+      - name: Upload Linux x64
+        if: always()
+        uses: actions/upload-artifact@v6
+        with:
+          name: matrix-binary-${{ matrix.id }}-linux-x64
+          path: bmx/linux-x64/libgdcc_probe.so
+          if-no-files-found: warn
+      - name: Upload Linux ARM64
+        if: always()
+        uses: actions/upload-artifact@v6
+        with:
+          name: matrix-binary-${{ matrix.id }}-linux-arm64
+          path: bmx/linux-arm64/libgdcc_probe.so
+          if-no-files-found: warn
+      - name: Upload Windows x64
+        if: always()
+        uses: actions/upload-artifact@v6
+        with:
+          name: matrix-binary-${{ matrix.id }}-windows-x64
+          path: bmx/windows-x64/libgdcc_probe.dll
+          if-no-files-found: warn
+      - name: Upload Windows ARM64
+        if: always()
+        uses: actions/upload-artifact@v6
+        with:
+          name: matrix-binary-${{ matrix.id }}-windows-arm64
+          path: bmx/windows-arm64/libgdcc_probe.dll
+          if-no-files-found: warn
+      - name: Upload macOS x64
+        if: always()
+        uses: actions/upload-artifact@v6
+        with:
+          name: matrix-binary-${{ matrix.id }}-macos-x64
+          path: bmx/macos-x64/libgdcc_probe.dylib
+          if-no-files-found: warn
+      - name: Upload macOS ARM64
+        if: always()
+        uses: actions/upload-artifact@v6
+        with:
+          name: matrix-binary-${{ matrix.id }}-macos-arm64
+          path: bmx/macos-arm64/libgdcc_probe.dylib
+          if-no-files-found: warn
+      - name: Upload only build evidence, not target SDKs or caches
+        if: always()
+        uses: actions/upload-artifact@v6
+        with:
+          name: matrix-build-evidence-${{ matrix.id }}
+          path: |
+            matrix-tools.json
+            bmx/matrix-summary.json
+            bmx/*/*.log
+            bmx/*/*.json
+          if-no-files-found: warn
+
+  native-test:
+    name: Run six producer libraries in Godot on ${{ matrix.id }}
+    needs: host-build
+    if: ${{ always() && !cancelled() }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - id: linux-x64
+            target: x86_64-linux-gnu.2.17
+            runner: ubuntu-24.04
+            architecture: x64
+          - id: linux-arm64
+            target: aarch64-linux-gnu.2.17
+            runner: ubuntu-24.04-arm
+            architecture: arm64
+          - id: windows-x64
+            target: x86_64-windows-gnu
+            runner: windows-2025
+            architecture: x64
+          - id: windows-arm64
+            target: aarch64-windows-gnu
+            runner: windows-11-arm
+            architecture: arm64
+          - id: macos-x64
+            target: x86_64-macos.11.0
+            runner: macos-15-intel
+            architecture: x64
+          - id: macos-arm64
+            target: aarch64-macos.11.0
+            runner: macos-15
+            architecture: arm64
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.13'
+          architecture: ${{ matrix.architecture }}
+      - uses: actions/download-artifact@v5
+        continue-on-error: true
+        with:
+          pattern: matrix-binary-*-${{ matrix.id }}
+          path: matrix-artifacts
+          merge-multiple: false
+      - name: Run each producer's real library in native Godot
+        run: python probe-zig-clang/run_godot_matrix.py --target ${{ matrix.target }} --artifacts matrix-artifacts --project godot --work matrix-native
+      - name: Upload per-producer execution evidence
+        if: always()
+        uses: actions/upload-artifact@v6
+        with:
+          name: matrix-native-evidence-${{ matrix.id }}
+          path: |
+            matrix-native/*.json
+            matrix-native/cases/*/*.json
+            matrix-native/cases/*/*.log
+          if-no-files-found: warn

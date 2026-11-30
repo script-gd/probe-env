@@ -134,3 +134,26 @@ project with an explicit six-platform GDExtension mapping, and runs
 This is a real integration test of one checked-in GDCC-generated project,
 using non-LTO C23 code at O2. It does not yet prove complete GDCC coverage,
 JNI integration or hot-reload parity.
+
+## Six-host × six-target real GDCC matrix
+
+The [all-host workflow](../.github/workflows/clang-zig-all-hosts.yml) builds
+all six target libraries on each of six native runner architectures. It
+installs separate Clang/LLD 20.1.8 and Zig 0.15.2 per build host and verifies
+that executable architecture and toolchain versions match the host. Each
+producer recreates the Zig resource pack locally and uses independent
+Clang/LLD, deleting the Zig seed cache before the actual GDCC compilation.
+The six target-side jobs each use one SHA-256-verified Godot 4.5.2 download
+and run all six producer libraries in separate projects.
+
+The Windows ARM64 **target** uses the previously validated isolated
+minicoro COFF-directive compatibility fix and the missing clear-cache
+compiler runtime builtin on all producer hosts. Other targets compile
+the original fixture. This control does not claim full ARM64 coroutine
+or hot-reload correctness.
+
+Artifacts are named matrix-binary-HOST-TARGET, and separate JSON and log
+evidence is preserved per pair. SDK/header/stub packs are not uploaded.
+Thirty off-diagonal cross builds plus six native builds are required for
+full success. All thirty-six final libraries must also pass the original
+Godot string-format regression.

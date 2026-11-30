@@ -88,7 +88,7 @@ class MultiTranslationUnitTests(unittest.TestCase):
             extract.library_basename("../libgdcc_probe", target)
         source = Path("/foo/project/runtime.c")
         self.assertEqual(extract.project_include_args(source, [source.parent, Path("/foo/sdk")]),
-                         ["-I", "/foo/project", "-I", "/foo/sdk"])
+                         ["-I", str(source.parent), "-I", str(Path("/foo/sdk"))])
 
 
 if __name__ == "__main__":

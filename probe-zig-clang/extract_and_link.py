@@ -61,29 +61,47 @@ def executable(value: str) -> Path:
     path = Path(value).absolute()
     if path.is_file():
         return path
+    if os.name == "nt" and not path.name.lower().endswith(".exe"):
+        with_exe = path.with_name(path.name + ".exe")
+        if with_exe.is_file():
+            return with_exe
     resolved = shutil.which(value)
     if resolved:
         return Path(resolved).absolute()
     raise RuntimeError(f"executable not found: {value}")
 
 
+def tool_name(value: str) -> str:
+    # Trace command names can contain either slash spelling and an optional
+    # .exe suffix. Do not resolve the executable symlink; its name selects LLD.
+    return value.replace("\\", "/").rsplit("/", 1)[-1].lower().removesuffix(".exe")
+
+
 def lld_command(value: str, target: Target) -> list[str]:
     path = Path(value).absolute()
-    suffix = ".exe" if os.name == "nt" else ""
+    suffixes = (".exe", "") if os.name == "nt" else ("",)
+
+    def find(directory: Path, name: str) -> Path | None:
+        for suffix in suffixes:
+            candidate = directory / (name + suffix)
+            if candidate.is_file():
+                return candidate
+        return None
+
     if path.is_dir():
-        named = path / (target.driver + suffix)
-        if named.is_file():
+        named = find(path, target.driver)
+        if named is not None:
             return [str(named)]
-        generic = path / ("lld" + suffix)
-        if generic.is_file():
+        generic = find(path, "lld")
+        if generic is not None:
             return [str(generic), "-flavor", target.flavor]
         raise RuntimeError(f"no {target.driver} or lld in {path}")
     path = executable(value)
-    base = path.name.removesuffix(".exe")
+    base = tool_name(path.name)
     if base == target.driver:
         return [str(path)]
-    named = path.parent / (target.driver + suffix)
-    if named.is_file():
+    named = find(path.parent, target.driver)
+    if named is not None:
         return [str(named)]
     if base == "lld":
         return [str(path), "-flavor", target.flavor]
@@ -101,6 +119,46 @@ def within(path: Path, root: Path) -> bool:
 def at_path(token: str, cwd: Path) -> Path:
     candidate = Path(token)
     return (candidate if candidate.is_absolute() else cwd / candidate).resolve()
+
+
+def trace_path(token: str, cwd: Path) -> Path | None:
+    """Resolve a possible pathname, never a linker/frontend option.
+
+    Windows rejects many ordinary arguments as invalid pathnames (for
+    example -MACHINE:ARM64 and -MLLVM:-float-abi=hard).  A trace also contains
+    integers, emulation names, and other non-file arguments.  Explicit output
+    and file-option operands are still parsed separately with strict at_path.
+    """
+    if not token or token.startswith(("-", "@")):
+        return None
+    if os.name == "nt":
+        # An absolute Windows filename has a drive prefix or a UNC/rooted
+        # spelling.  COFF options written as /DLL or /ENTRY:... are not files.
+        _, rest = os.path.splitdrive(token)
+        if any(char in rest for char in ':*?"<>|'):
+            return None
+    try:
+        return at_path(token, cwd)
+    except (OSError, ValueError):
+        return None
+
+
+def path_spelling(value: str | Path) -> str:
+    text = str(value).replace("\\", "/")
+    # GetFinalPathNameByHandle or a Windows tool can emit long-path prefixes.
+    if text.lower().startswith("//?/unc/"):
+        text = "//" + text[8:]
+    elif text.startswith("//?/"):
+        text = text[4:]
+    if os.name == "nt":
+        return text.casefold()
+    return text
+
+
+def references_path(argument: str, directory: Path) -> bool:
+    # Also catches paths inside joined flags.  Case and slash spellings may
+    # differ between Python and Zig/Clang on Windows.
+    return path_spelling(directory) in path_spelling(argument)
 
 
 def safe_trace_path(path: Path) -> None:
@@ -145,7 +203,7 @@ def run(command: list[str], cwd: Path, env: dict[str, str], log: Path | None = N
 def discover_headers(zig: Path, target: Target, stage: Path, env: dict[str, str], out: Path) -> tuple[Path, list[Path]]:
     result = run([str(zig), "libc", "-target", target.zig, "-includes"],
                  stage, env, out / "zig-includes.log")
-    dirs = [Path(line.strip()).resolve() for line in result.stdout.splitlines() if line.strip()]
+    dirs = [at_path(line.strip(), stage) for line in result.stdout.splitlines() if line.strip()]
     if not dirs:
         raise RuntimeError("zig libc -includes returned no directories")
     existing = [path for path in dirs if path.is_dir()]
@@ -179,9 +237,8 @@ def source_command(trace: str, source: Path, stage: Path) -> list[str]:
     candidates = []
     for line in trace.splitlines():
         argv = line.split()
-        if len(argv) > 3 and argv[1] == "clang" and "-target" in argv:
-            if any(not arg.startswith("-") and at_path(arg, stage) == source
-                   for arg in argv[2:]):
+        if len(argv) > 3 and tool_name(argv[1]) == "clang" and "-target" in argv:
+            if any(trace_path(arg, stage) == source for arg in argv[2:]):
                 candidates.append(argv)
     if len(candidates) != 1:
         raise RuntimeError(f"expected one verbose Zig source command, got {len(candidates)}")
@@ -241,13 +298,13 @@ def linker_command(trace: str, target: Target, seed_obj: Path | Sequence[Path],
         if not args:
             continue
         if target.os == "macos":
-            if args[:2] != ["zig", "ld"]:
+            if len(args) < 2 or tool_name(args[0]) != "zig" or tool_name(args[1]) != "ld":
                 continue
             argv = args[2:]
             if "-dylib" not in argv:
                 continue
         else:
-            if args[0] != target.driver:
+            if tool_name(args[0]) != target.driver:
                 continue
             argv = args[1:]
             if target.os == "linux" and "-shared" not in argv:
@@ -258,8 +315,10 @@ def linker_command(trace: str, target: Target, seed_obj: Path | Sequence[Path],
         for arg in argv:
             if target.os == "windows" and arg.upper().startswith(("-WHOLEARCHIVE:", "/WHOLEARCHIVE:")):
                 observed.add(at_path(arg.split(":", 1)[1], stage))
-            elif not arg.startswith("-"):
-                observed.add(at_path(arg, stage))
+            else:
+                candidate = trace_path(arg, stage)
+                if candidate is not None:
+                    observed.add(candidate)
         if not seeds.issubset(observed):
             continue
         fallback.append(argv)
@@ -376,18 +435,18 @@ def replay_elf_coff(argv: list[str], target: Target, stage: Path,
         if arg.startswith("@"):
             raise RuntimeError(f"unexpected response-file argument: {arg}")
 
-        item = at_path(arg, stage)
+        item = trace_path(arg, stage)
         if item in replacements:
             relocated.extend(map(str, replacements[item]))
             replaced[item] += 1
-        elif item.is_file():
+        elif item is not None and item.is_file():
             relocated.append(str(pack.copy(item)))
         else:
             # No implicit bare archive or object names: they must be resolved
             # by Zig's observed seed link, not by the host environment.
             if not arg.startswith("-") and re.search(r"\.(?:a|o|obj|lib|so(?:\.[0-9]+)*|tbd|dylib|dll)$", arg, re.I):
                 raise RuntimeError(f"unresolved linker input: {arg}")
-            if str(stage) in arg:
+            if references_path(arg, stage):
                 raise RuntimeError(f"unhandled staging path in linker argument: {arg}")
             relocated.append(arg)
     if any(replaced[seed] != 1 for seed in replacements):
@@ -418,7 +477,9 @@ def build_macho_args(argv: list[str], target: Target, stage: Path, zig_lib: Path
     for i, arg in enumerate(argv):
         if i == out_pos or arg.startswith("-"):
             continue
-        item = at_path(arg, stage)
+        item = trace_path(arg, stage)
+        if item is None:
+            continue
         if item in replacements:
             objects.extend(map(str, replacements[item]))
             replaced[item] += 1
@@ -597,7 +658,7 @@ def main() -> int:
         else:
             ld_args = replay_elf_coff(seed_ld_argv, target, stage, seed_objs,
                                       independent_objs, output, pack)
-        if str(stage) in "\n".join(ld_args):
+        if any(references_path(arg, stage) for arg in ld_args):
             raise RuntimeError("relocated linker still references staging cache")
         # The independent phase must not be able to use the seed objects or
         # Zig cache. Delete the staging directory after all inputs are packed.
