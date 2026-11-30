@@ -1,0 +1,618 @@
+name: GDCC patched JNI native library size audit
+
+# Compare real Release binaries from the same patched LLVM 20.1.8 SDKs.
+# Representative x64 hosts hold architecture fixed when comparing OSes.
+on:
+  push:
+    branches:
+      - probe-clang-zig-cross
+    paths:
+      - '.github/workflows/clang-lld-jni-size.yml'
+      - 'probe-clang-jni/audit_native_size.py'
+      - 'probe-clang-jni/audit_link_map.py'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: clang-lld-jni-size-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  linux-x64-size-audit:
+    name: Linux x64 JDK 25, patched static LLVM 20.1.8
+    runs-on: ubuntu-24.04
+    timeout-minutes: 50
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.13'
+          architecture: x64
+      - uses: actions/setup-java@v5
+        with:
+          java-version: '25'
+          distribution: temurin
+          architecture: x64
+
+      - name: Install same-version native LLVM, Clang and LLD static development libraries
+        shell: bash
+        run: |
+          set -euxo pipefail
+          curl -fsSL --retry 3 https://apt.llvm.org/llvm-snapshot.gpg.key |
+            sudo gpg --dearmor --yes -o /usr/share/keyrings/apt-llvm.gpg
+          echo 'deb [signed-by=/usr/share/keyrings/apt-llvm.gpg] https://apt.llvm.org/noble/ llvm-toolchain-noble-20 main' |
+            sudo tee /etc/apt/sources.list.d/llvm-20.list
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            clang-20 lld-20 llvm-20 llvm-20-dev libclang-20-dev libclang-cpp20-dev liblld-20-dev libpolly-20-dev \
+            cmake ninja-build libffi-dev libedit-dev libxml2-dev libzstd-dev zlib1g-dev libz3-dev \
+            binutils xz-utils
+          {
+            /usr/lib/llvm-20/bin/llvm-config --version
+            /usr/lib/llvm-20/bin/llvm-config --link-static --system-libs all
+            /usr/lib/llvm-20/bin/clang --version
+            /usr/lib/llvm-20/bin/ld.lld --version
+            java -version
+            javac -version
+            uname -a
+            dpkg-query -W -f='${Package} ${Version}\n' \
+              clang-20 lld-20 llvm-20-dev libclang-20-dev liblld-20-dev
+            ls -lh /usr/lib/llvm-20/lib/libLLVMSupport.a
+          } 2>&1 | tee patched-environment.log
+
+      - name: Recompile only affected LLVM Support translation units
+        shell: bash
+        run: |
+          set -euxo pipefail
+          python -u probe-clang-jni/build_patched_support.py \
+            --llvm-bin /usr/lib/llvm-20/bin --out patched-support \
+            2>&1 | tee patched-support-build.log
+          test -f patched-support/libLLVMSupport.a
+          test -f patched-support/metadata.json
+
+      - name: Install pinned native Zig and verify toolchain
+        shell: bash
+        run: |
+          set -euxo pipefail
+          python probe-zig-clang/setup_matrix_tools.py \
+            --host linux-x64 --llvm-bin /usr/lib/llvm-20/bin \
+            --work matrix-tools --out matrix-tools.json
+
+      - name: Configure JNI bridge with static LLVM and patched Support archive
+        shell: bash
+        run: |
+          set -euxo pipefail
+          cmake -S probe-clang-jni -B build-jni-size -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_C_COMPILER=/usr/lib/llvm-20/bin/clang \
+            -DCMAKE_CXX_COMPILER=/usr/lib/llvm-20/bin/clang++ \
+            -DLLVM_DIR=/usr/lib/llvm-20/lib/cmake/llvm \
+            -DClang_DIR=/usr/lib/llvm-20/lib/cmake/clang \
+            -DLLD_DIR=/usr/lib/llvm-20/lib/cmake/lld \
+            -DGDCC_JNI_STATIC_LLVM=ON \
+            -DGDCC_JNI_PATCHED_SUPPORT="$PWD/patched-support/libLLVMSupport.a" \
+            -DCMAKE_SHARED_LINKER_FLAGS="-fuse-ld=/usr/lib/llvm-20/bin/ld.lld" \
+            2>&1 | tee patched-cmake.log
+
+      - name: Build JNI shared library and check that no shared LLVM is loaded
+        shell: bash
+        run: |
+          set -euxo pipefail
+          cmake --build build-jni-size --verbose --parallel 2 -- -d keeprsp 2>&1 | tee patched-jni-build.log
+          library=build-jni-size/lib/libgdcc_jni_probe.so
+          test -f "$library"
+          {
+            file "$library"
+            ls -lh "$library"
+            sha256sum "$library"
+            ldd "$library"
+            readelf -d "$library"
+            /usr/lib/llvm-20/bin/llvm-nm --defined-only --demangle "$library" |
+              grep -E 'llvm::CrashRecoveryContext::(Enable|HandleExit)\(|llvm::sys::PrintStackTraceOnErrorSignal\(|llvm::sys::Process::PreventCoreFiles\('
+          } 2>&1 | tee patched-native-library.log
+          grep -E 'patched-support/libLLVMSupport\.a\((CrashRecoveryContext|Signals|Process)\.cpp\.o\)' build-jni-size/jni-link.map | awk '!seen[$NF]++' | head -40 > patched-link-members.log || true
+          for member in CrashRecoveryContext Signals Process; do
+            grep -q "patched-support/libLLVMSupport.a($member.cpp.o)" build-jni-size/jni-link.map
+          done
+          if ldd "$library" | grep -E 'libLLVM[^ ]*\.so|libclang[^ ]*\.so|liblld[^ ]*\.so|not found'; then
+            echo '::error::Unexpected shared LLVM/Clang/LLD library or unresolved dependency'
+            exit 1
+          fi
+          if readelf -d "$library" | grep -E 'NEEDED.*lib(LLVM|clang|lld)[^]]*\.so'; then
+            echo '::error::Static patched JNI probe must not depend on a second LLVM runtime'
+            exit 1
+          fi
+
+      - name: Audit real binary size and link-map contributions
+        shell: bash
+        run: |
+          set -euxo pipefail
+          python -u probe-clang-jni/audit_native_size.py \
+            --build build-jni-size --out size-audit \
+            --llvm-bin /usr/lib/llvm-20/bin --host linux-x64 \
+            2>&1 | tee size-audit.log
+
+      - name: Revalidate compact binary with the actual GDCC fixture
+        shell: bash
+        run: |
+          set -euxo pipefail
+          ulimit -c 0
+          python -u probe-clang-jni/run_jni_probe.py \
+            --native-lib size-audit/compact/libgdcc_jni_probe.so \
+            --tools matrix-tools.json --out size-validation \
+            --target linux-x64 --require-signal-clean --jit --repeat 3 \
+            2>&1 | tee size-validation.log
+
+      - name: Upload size metrics, compressed linker maps and validation evidence
+        if: always()
+        uses: actions/upload-artifact@v6
+        with:
+          name: clang-lld-jni-size-linux-x64
+          path: |
+            patched-*.log
+            patched-support/metadata.json
+            patched-support/config-only/CMakeFiles/CMakeConfigureLog.yaml
+            matrix-tools.json
+            size-*.log
+            size-audit/**/*.json
+            size-audit/**/*.log
+            size-audit/**/*.txt
+            size-audit/**/*.csv
+            size-audit/**/*.tsv
+            size-audit/**/*.gz
+            size-validation/**/*.json
+            size-validation/**/*.log
+            size-validation/**/*.txt
+            size-validation/**/protocol.tsv
+            **/hs_err_pid*.log
+            build-jni-size/CMakeFiles/CMakeConfigureLog.yaml
+            build-jni-size/CMakeCache.txt
+          if-no-files-found: warn
+
+  windows-x64-size-audit:
+    name: Patched static JNI on windows-x64 (MSVC ABI, JDK 25, LLVM 20.1.8)
+    runs-on: windows-2025
+    timeout-minutes: 90
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.13'
+          architecture: x64
+      - uses: actions/setup-java@v5
+        with:
+          java-version: '25'
+          distribution: temurin
+          architecture: x64
+      - uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+
+      - name: Native official LLVM developer archive
+        run: |
+          python -u probe-clang-jni/setup_windows_llvm_dev.py --host 'windows-x64' 2>&1 | Tee-Object -FilePath windows-llvm-dev.log
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $root = (Resolve-Path llvm-dev).Path
+          "LLVM_DEV_ROOT=$root" >> $env:GITHUB_ENV
+          "$root\bin" >> $env:GITHUB_PATH
+          java -version 2>&1 | Tee-Object -FilePath jni-java-version.log
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      # The official Windows SDK archives have historically omitted their
+      # static libxml2 dependency (llvm-project#172890). Build the matching
+      # release-script version from its pinned public source commit.
+      - name: Checkout release-script libxml2 dependency
+        uses: actions/checkout@v5
+        with:
+          repository: GNOME/libxml2
+          ref: b48e77cf4f6fa0792c5f4b639707a2b0675e461b # v2.9.12
+          path: libxml2-src
+      - name: Build matching static libxml2 (/MT)
+        run: |
+          $flags = @(
+            '-DCMAKE_BUILD_TYPE=Release',
+            "-DCMAKE_INSTALL_PREFIX=$PWD/libxml2-dev",
+            "-DCMAKE_C_COMPILER=$env:LLVM_DEV_ROOT/bin/clang-cl.exe",
+            "-DCMAKE_LINKER=$env:LLVM_DEV_ROOT/bin/lld-link.exe",
+            "-DCMAKE_AR=$env:LLVM_DEV_ROOT/bin/llvm-lib.exe",
+            '-DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreaded',
+            '-DBUILD_SHARED_LIBS=OFF',
+            '-DLIBXML2_WITH_C14N=OFF',
+            '-DLIBXML2_WITH_CATALOG=OFF',
+            '-DLIBXML2_WITH_DEBUG=OFF',
+            '-DLIBXML2_WITH_DOCB=OFF',
+            '-DLIBXML2_WITH_FTP=OFF',
+            '-DLIBXML2_WITH_HTML=OFF',
+            '-DLIBXML2_WITH_HTTP=OFF',
+            '-DLIBXML2_WITH_ICONV=OFF',
+            '-DLIBXML2_WITH_ICU=OFF',
+            '-DLIBXML2_WITH_ISO8859X=OFF',
+            '-DLIBXML2_WITH_LEGACY=OFF',
+            '-DLIBXML2_WITH_LZMA=OFF',
+            '-DLIBXML2_WITH_MEM_DEBUG=OFF',
+            '-DLIBXML2_WITH_MODULES=OFF',
+            '-DLIBXML2_WITH_OUTPUT=ON',
+            '-DLIBXML2_WITH_PATTERN=OFF',
+            '-DLIBXML2_WITH_PROGRAMS=OFF',
+            '-DLIBXML2_WITH_PUSH=OFF',
+            '-DLIBXML2_WITH_PYTHON=OFF',
+            '-DLIBXML2_WITH_READER=OFF',
+            '-DLIBXML2_WITH_REGEXPS=OFF',
+            '-DLIBXML2_WITH_RUN_DEBUG=OFF',
+            '-DLIBXML2_WITH_SAX1=OFF',
+            '-DLIBXML2_WITH_SCHEMAS=OFF',
+            '-DLIBXML2_WITH_SCHEMATRON=OFF',
+            '-DLIBXML2_WITH_TESTS=OFF',
+            '-DLIBXML2_WITH_THREADS=ON',
+            '-DLIBXML2_WITH_THREAD_ALLOC=OFF',
+            '-DLIBXML2_WITH_TREE=ON',
+            '-DLIBXML2_WITH_VALID=OFF',
+            '-DLIBXML2_WITH_WRITER=OFF',
+            '-DLIBXML2_WITH_XINCLUDE=OFF',
+            '-DLIBXML2_WITH_XPATH=OFF',
+            '-DLIBXML2_WITH_XPTR=OFF',
+            '-DLIBXML2_WITH_ZLIB=OFF'
+          )
+          cmake -S libxml2-src -B libxml2-build -G Ninja @flags 2>&1 | Tee-Object -FilePath jni-libxml2-configure.log
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cmake --build libxml2-build --target install --parallel 2 2>&1 | Tee-Object -FilePath jni-libxml2-build.log
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $lib = Get-ChildItem libxml2-dev/lib -Filter 'libxml2s.lib' | Select-Object -First 1
+          if (!$lib) { throw 'Static libxml2s.lib not installed' }
+          "LIBXML2_STATIC=$($lib.FullName)" >> $env:GITHUB_ENV
+          "LIBXML2_HEADERS=$((Resolve-Path libxml2-dev/include/libxml2).Path)" >> $env:GITHUB_ENV
+          # The CMake exports may refer to the bare library name or the
+          # imported LibXml2::LibXml2 target. Make either form available.
+          Copy-Item $lib.FullName "$env:LLVM_DEV_ROOT/lib/libxml2s.lib"
+
+      - name: Recompile only affected LLVM Support translation units
+        run: |
+          python -u probe-clang-jni/build_patched_support_windows.py --llvm-bin "$env:LLVM_DEV_ROOT/bin" --out patched-support 2>&1 | Tee-Object -FilePath patched-support-build.log
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if (!(Test-Path patched-support/LLVMSupport.lib)) { throw 'Missing patched LLVMSupport.lib' }
+          if (!(Test-Path patched-support/metadata.json)) { throw 'Missing patched archive metadata' }
+          Get-FileHash -Algorithm SHA256 patched-support/LLVMSupport.lib | Format-List | Out-File patched-support-sha256.log
+
+      - name: Install pinned native Zig and verify toolchain
+        run: |
+          python -u probe-zig-clang/setup_matrix_tools.py --host 'windows-x64' --llvm-bin "$env:LLVM_DEV_ROOT/bin" --work matrix-tools --out matrix-tools.json 2>&1 | Tee-Object -FilePath jni-matrix-tools.log
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Configure JNI bridge with static LLVM and replaced LLVMSupport
+        run: |
+          # VS2026's current MSVC STL requires Clang >=22; use the runner's
+          # native MSVC build compiler/CRT instead of forcing LLVM20's
+          # executable compiler on this one bridge TU. The embedded libraries
+          # and runtime CLI reference tools remain exactly LLVM 20.1.8.
+          $cl = (Get-Command cl.exe -ErrorAction Stop).Source
+          $link = (Get-Command link.exe -ErrorAction Stop).Source
+          $lib = (Get-Command lib.exe -ErrorAction Stop).Source
+          $support = (Resolve-Path patched-support/LLVMSupport.lib).Path.Replace('\', '/')
+          $map = Join-Path $PWD 'build-jni-size/jni-link.map'
+          $map = $map.Replace('\', '/')
+          $flags = @(
+            '-DCMAKE_BUILD_TYPE=Release',
+            '-DGDCC_JNI_STATIC_LLVM=ON',
+            "-DGDCC_JNI_PATCHED_SUPPORT=$support",
+            "-DCMAKE_SHARED_LINKER_FLAGS=/MAP:$map",
+            '-DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreaded',
+            # Match LLVM's own HandleLLVMOptions.cmake MSVC mode; the
+            # traditional preprocessor mis-expands generated Option IDs.
+            # Preserve CMake's original Windows and EHsc defaults.
+            '-DCMAKE_CXX_FLAGS=/DWIN32 /D_WINDOWS /EHsc /Zc:preprocessor /Zc:__cplusplus /Zc:inline /bigobj',
+            "-DCMAKE_C_COMPILER=$cl",
+            "-DCMAKE_CXX_COMPILER=$cl",
+            "-DCMAKE_LINKER=$link",
+            "-DCMAKE_AR=$lib",
+            "-DLLVM_DIR=$env:LLVM_DEV_ROOT/lib/cmake/llvm",
+            "-DClang_DIR=$env:LLVM_DEV_ROOT/lib/cmake/clang",
+            "-DLLD_DIR=$env:LLVM_DEV_ROOT/lib/cmake/lld",
+            "-DLIBXML2_INCLUDE_DIR=$env:LIBXML2_HEADERS",
+            "-DLIBXML2_LIBRARY=$env:LIBXML2_STATIC",
+            "-DLIBXML2_LIBRARIES=$env:LIBXML2_STATIC"
+          )
+          cmake -S probe-clang-jni -B build-jni-size -G Ninja @flags 2>&1 | Tee-Object -FilePath patched-cmake.log
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Build and inspect patched native JNI DLL
+        run: |
+          cmake --build build-jni-size --verbose --parallel 2 -- -d keeprsp 2>&1 | Tee-Object -FilePath patched-jni-build.log
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $dll = (Resolve-Path build-jni-size/lib/gdcc_jni_probe.dll).Path
+          Get-Item $dll | Format-List Name,Length | Out-File patched-native-library.log
+          Get-FileHash -Algorithm SHA256 $dll | Format-List | Out-File patched-native-library.log -Append
+          $report = & "$env:LLVM_DEV_ROOT/bin/llvm-readobj.exe" --file-headers --coff-imports --coff-exports $dll
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $report | Tee-Object -FilePath patched-native-library.log -Append
+          $expectedMachine = 'IMAGE_FILE_MACHINE_AMD64'
+          if (-not ($report -match "Machine:\s+$expectedMachine\s")) { throw "Unexpected JNI DLL architecture: expected $expectedMachine" }
+          if (-not ($report -match 'Name:\s+Java_Probe_invoke\b')) { throw 'JNI entry point Java_Probe_invoke not exported' }
+          if ($report -match '(?i)Name:\s+(?:lib)?(?:LLVM|clang|lld)[^\r\n]*\.dll\s*$') {
+            throw 'Patched JNI library must not import a second LLVM/Clang/LLD runtime'
+          }
+          # CMake's vs_link_dll wrapper suppresses /VERBOSE:LIB output on
+          # successful links. Ninja retains the actual @response-file inputs
+          # with -d keeprsp, so verify the full linked-archive path directly.
+          $rsp = 'build-jni-size/CMakeFiles/gdcc_jni_probe.rsp'
+          if (Test-Path $rsp) {
+            $linkInputs = Get-Content -Raw $rsp
+            Copy-Item $rsp patched-link-response.rsp
+            "Source: retained Ninja link response file $rsp" | Out-File patched-link-archive.log
+          } else {
+            # A Ninja version may use an inline command instead. The target's
+            # actual LINK_LIBRARIES variable is the authoritative link graph.
+            $linkInputs = (Get-Content build-jni-size/build.ninja | Select-String -Pattern '^\s+LINK_LIBRARIES\s*=' | ForEach-Object { $_.Line }) -join "`n"
+            if (!$linkInputs) { throw 'No JNI LINK_LIBRARIES evidence in build.ninja' }
+            'Source: Ninja LINK_LIBRARIES entries' | Out-File patched-link-archive.log
+          }
+          $linkInputs | Out-File patched-link-archive.log -Append
+          if ($linkInputs -notmatch '(?i)patched-support[\\/]LLVMSupport\.lib') { throw 'Native linker inputs do not name the patched LLVMSupport.lib' }
+          if ($linkInputs -match '(?i)llvm-dev[\\/]lib[\\/]LLVMSupport\.lib') { throw 'Native linker inputs still include the stock LLVMSupport.lib' }
+          # MSVC map identifies all three linked archive members by basename.
+          $memberLines = @(Get-Content build-jni-size/jni-link.map | Where-Object { $_ -match '(?i)LLVMSupport:[^\r\n]*(?:CrashRecoveryContext|Signals|Process)(?:\.cpp)?\.obj' })
+          $memberLines | Out-File patched-link-members.log
+          foreach ($member in @('CrashRecoveryContext', 'Signals', 'Process')) {
+            if (-not ($memberLines -match "(?i)LLVMSupport[^\r\n]*$member(?:\.cpp)?\.obj")) {
+              throw "Patched Support translation unit missing from JNI map: $member"
+            }
+          }
+
+      - name: Audit real binary size and link-map contributions
+        run: |
+          python -u probe-clang-jni/audit_native_size.py --build build-jni-size --out size-audit --llvm-bin "$env:LLVM_DEV_ROOT/bin" --host windows-x64 2>&1 | Tee-Object -FilePath size-audit.log
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Revalidate compact binary with the actual GDCC fixture
+        run: |
+          python -u probe-clang-jni/run_jni_probe.py --native-lib size-audit/compact/gdcc_jni_probe.dll --tools matrix-tools.json --out size-validation --target windows-x64 --require-signal-clean --jit --repeat 3 2>&1 | Tee-Object -FilePath size-validation.log
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Upload size metrics, compressed linker maps and validation evidence
+        if: always()
+        uses: actions/upload-artifact@v6
+        with:
+          name: clang-lld-jni-size-windows-x64
+          path: |
+            patched-*.log
+            patched-support/metadata.json
+            patched-support/config-only/CMakeFiles/CMakeConfigureLog.yaml
+            matrix-tools.json
+            size-*.log
+            size-audit/**/*.json
+            size-audit/**/*.log
+            size-audit/**/*.txt
+            size-audit/**/*.csv
+            size-audit/**/*.tsv
+            size-audit/**/*.gz
+            size-validation/**/*.json
+            size-validation/**/*.log
+            size-validation/**/*.txt
+            size-validation/**/protocol.tsv
+            **/hs_err_pid*.log
+            build-jni-size/CMakeFiles/CMakeConfigureLog.yaml
+            build-jni-size/CMakeCache.txt
+            windows-llvm-dev.json
+            windows-llvm-dev.log
+            jni-*.log
+            patched-link-response.rsp
+          if-no-files-found: warn
+
+  macos-x64-size-audit:
+    name: macos-x64 JDK 25, patched static LLVM 20.1.8
+    runs-on: macos-15-intel
+    timeout-minutes: 75
+    env:
+      MACOSX_DEPLOYMENT_TARGET: '11.0'
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-java@v5
+        with:
+          java-version: '25'
+          distribution: temurin
+          architecture: x64
+
+      # The conda-forge 20.1.8 development packages supply native headers,
+      # tools and static component archives on both Darwin architectures.
+      # Do not use the monolithic shared LLVM/clang-cpp for the JNI DLL.
+      - name: Install native LLVM 20.1.8 static development packages
+        uses: mamba-org/setup-micromamba@v3
+        with:
+          environment-name: gdcc-patched-llvm20
+          create-args: >-
+            clang=20.1.8=default_*
+            clangxx=20.1.8=default_*
+            clangdev=20.1.8=default_*
+            llvmdev=20.1.8
+            llvm-tools=20.1.8
+            lld=20.1.8
+            libxml2-devel
+            zlib
+            zstd
+            cmake
+            ninja
+            python=3.13
+          init-shell: none
+          cache-environment: false
+
+      - name: Verify native JDK, LLVM, archives and Xcode SDK
+        shell: micromamba-shell {0}
+        run: |
+          set -euxo pipefail
+          export SDKROOT="$(xcrun --sdk macosx --show-sdk-path)"
+          {
+            uname -a
+            sw_vers
+            xcode-select -p
+            xcrun --sdk macosx --show-sdk-path
+            xcrun --sdk macosx --show-sdk-version
+            file "$JAVA_HOME/bin/java"
+            java -version
+            javac -version
+            python -c 'import sys; print(sys.executable, sys.version)'
+            "$CONDA_PREFIX/bin/llvm-config" --version
+            "$CONDA_PREFIX/bin/llvm-config" --libdir
+            "$CONDA_PREFIX/bin/llvm-config" --includedir
+            "$CONDA_PREFIX/bin/llvm-config" --link-static --system-libs all
+            "$CONDA_PREFIX/bin/clang" --version
+            "$CONDA_PREFIX/bin/clang++" --version
+            "$CONDA_PREFIX/bin/ld.lld" --version
+            micromamba list
+            ls -lh "$CONDA_PREFIX/lib/libLLVMSupport.a"
+            ls -lh "$CONDA_PREFIX/lib/libclangFrontend.a"
+            for component in ELF COFF MinGW MachO Common; do
+              ls -lh "$CONDA_PREFIX/lib/liblld${component}.a"
+            done
+            python - "macos-x64" <<'PY'
+          import os, sys
+          from pathlib import Path
+          sys.path.insert(0, "probe-zig-clang")
+          from setup_matrix_tools import host_check, native_binary
+          host = sys.argv[1]
+          host_check(host)
+          for executable in ("java", "javac"):
+              native_binary((Path(os.environ["JAVA_HOME"]) / "bin" / executable).resolve(), host)
+          if (Path(os.environ["CONDA_PREFIX"]) / "bin" / "llvm-config").is_file():
+              native_binary((Path(os.environ["CONDA_PREFIX"]) / "bin" / "llvm-config").resolve(), host)
+          PY
+          } 2>&1 | tee patched-environment.log
+
+      - name: Recompile only three patched LLVM Support translation units
+        shell: micromamba-shell {0}
+        run: |
+          set -euxo pipefail
+          export SDKROOT="$(xcrun --sdk macosx --show-sdk-path)"
+          python -u probe-clang-jni/build_patched_support_macos.py \
+            --llvm-bin "$CONDA_PREFIX/bin" --out patched-support \
+            --sdk "$SDKROOT" \
+            2>&1 | tee patched-support-build.log
+          test -f patched-support/libLLVMSupport.a
+          test -f patched-support/metadata.json
+
+      - name: Install and verify native Zig and standalone LLVM
+        shell: micromamba-shell {0}
+        run: |
+          set -euxo pipefail
+          python probe-zig-clang/setup_matrix_tools.py \
+            --host "macos-x64" --llvm-bin "$CONDA_PREFIX/bin" \
+            --work matrix-tools --out matrix-tools.json
+
+      - name: Configure JNI bridge against patched static Support archive
+        shell: micromamba-shell {0}
+        run: |
+          set -euxo pipefail
+          export SDKROOT="$(xcrun --sdk macosx --show-sdk-path)"
+          cmake -S probe-clang-jni -B build-jni-size -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_C_COMPILER="$CONDA_PREFIX/bin/clang" \
+            -DCMAKE_CXX_COMPILER="$CONDA_PREFIX/bin/clang++" \
+            -DCMAKE_OSX_ARCHITECTURES="x86_64" \
+            -DCMAKE_OSX_SYSROOT="$SDKROOT" \
+            -DCMAKE_OSX_DEPLOYMENT_TARGET="$MACOSX_DEPLOYMENT_TARGET" \
+            -DCMAKE_PREFIX_PATH="$CONDA_PREFIX" \
+            -DCMAKE_BUILD_RPATH="$CONDA_PREFIX/lib" \
+            -DCMAKE_SHARED_LINKER_FLAGS="-L$CONDA_PREFIX/lib" \
+            -DLLVM_DIR="$CONDA_PREFIX/lib/cmake/llvm" \
+            -DClang_DIR="$CONDA_PREFIX/lib/cmake/clang" \
+            -DLLD_DIR="$CONDA_PREFIX/lib/cmake/lld" \
+            -DGDCC_JNI_STATIC_LLVM=ON \
+            -DGDCC_JNI_PATCHED_SUPPORT="$PWD/patched-support/libLLVMSupport.a" \
+            2>&1 | tee patched-cmake.log
+
+      - name: Build native JNI dylib and verify patched archive and dependencies
+        shell: micromamba-shell {0}
+        run: |
+          set -euxo pipefail
+          export SDKROOT="$(xcrun --sdk macosx --show-sdk-path)"
+          cmake --build build-jni-size --verbose --parallel 2 -- -d keeprsp 2>&1 | tee patched-jni-build.log
+          library=build-jni-size/lib/libgdcc_jni_probe.dylib
+          test -f "$library"
+          codesign --force --sign - "$library"
+          test "$(lipo -archs "$library")" = "x86_64"
+          {
+            file "$library"
+            ls -lh "$library"
+            shasum -a 256 "$library"
+            codesign --verify --strict --verbose=2 "$library"
+            otool -L "$library"
+            otool -hv "$library"
+            "$CONDA_PREFIX/bin/llvm-nm" --defined-only --demangle "$library" |
+              grep -E 'llvm::CrashRecoveryContext::(Enable|HandleExit)\(|llvm::sys::PrintStackTraceOnErrorSignal\(|llvm::sys::Process::PreventCoreFiles\(|Java_Probe_invoke'
+          } 2>&1 | tee patched-native-library.log
+          test -f build-jni-size/jni-link.map
+          python - <<'PY' | tee patched-link-members.log
+          import json
+          from pathlib import Path
+          metadata = json.loads(Path("patched-support/metadata.json").read_text())
+          tokens = {
+              "patched-support/libLLVMSupport.a(" + record["member"] + ")": []
+              for record in metadata["replaced_members"]
+          }
+          with Path("build-jni-size/jni-link.map").open(errors="replace") as stream:
+              for line in stream:
+                  for token, matches in tokens.items():
+                      if len(matches) < 5 and token in line:
+                          matches.append(line.rstrip())
+          for token, matches in tokens.items():
+              if not matches:
+                  raise RuntimeError(f"Patched Support object missing from link map: {token}")
+              print(*matches, sep="\n")
+          PY
+          if otool -L "$library" | grep -iE 'lib(LLVM|clang|lld)[^[:space:]]*\.dylib'; then
+            echo '::error::Static patched JNI dylib must not depend on shared LLVM, Clang or LLD'
+            exit 1
+          fi
+          "$CONDA_PREFIX/bin/llvm-nm" --defined-only --extern-only "$library" | grep -E '[[:space:]]_?Java_Probe_invoke$'
+
+      - name: Audit real binary size and link-map contributions
+        shell: micromamba-shell {0}
+        run: |
+          set -euxo pipefail
+          export SDKROOT="$(xcrun --sdk macosx --show-sdk-path)"
+          python -u probe-clang-jni/audit_native_size.py \
+            --build build-jni-size --out size-audit \
+            --llvm-bin "$CONDA_PREFIX/bin" --host macos-x64 \
+            2>&1 | tee size-audit.log
+
+      - name: Revalidate compact binary with the actual GDCC fixture
+        shell: micromamba-shell {0}
+        run: |
+          set -euxo pipefail
+          ulimit -c 0
+          codesign --verify --strict --verbose=2 size-audit/compact/libgdcc_jni_probe.dylib
+          python -u probe-clang-jni/run_jni_probe.py \
+            --native-lib size-audit/compact/libgdcc_jni_probe.dylib \
+            --tools matrix-tools.json --out size-validation \
+            --target macos-x64 --require-signal-clean --jit --repeat 3 \
+            2>&1 | tee size-validation.log
+
+      - name: Upload size metrics, compressed linker maps and validation evidence
+        if: always()
+        uses: actions/upload-artifact@v6
+        with:
+          name: clang-lld-jni-size-macos-x64
+          path: |
+            patched-*.log
+            patched-support/metadata.json
+            patched-support/config-only/CMakeFiles/CMakeConfigureLog.yaml
+            matrix-tools.json
+            size-*.log
+            size-audit/**/*.json
+            size-audit/**/*.log
+            size-audit/**/*.txt
+            size-audit/**/*.csv
+            size-audit/**/*.tsv
+            size-audit/**/*.gz
+            size-validation/**/*.json
+            size-validation/**/*.log
+            size-validation/**/*.txt
+            size-validation/**/protocol.tsv
+            **/hs_err_pid*.log
+            build-jni-size/CMakeFiles/CMakeConfigureLog.yaml
+            build-jni-size/CMakeCache.txt
+          if-no-files-found: warn
+
