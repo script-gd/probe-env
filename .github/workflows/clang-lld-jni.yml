@@ -112,6 +112,49 @@ jobs:
             --tools matrix-tools.json --out jni-results \
             2>&1 | tee jni-run.log
 
+
+      - name: Upload JNI-generated linux-x64 library
+        uses: actions/upload-artifact@v6
+        with:
+          name: matrix-binary-${{ matrix.host }}-linux-x64
+          path: jni-results/linux-x64/libgdcc_probe.so
+          if-no-files-found: error
+
+      - name: Upload JNI-generated linux-arm64 library
+        uses: actions/upload-artifact@v6
+        with:
+          name: matrix-binary-${{ matrix.host }}-linux-arm64
+          path: jni-results/linux-arm64/libgdcc_probe.so
+          if-no-files-found: error
+
+      - name: Upload JNI-generated windows-x64 library
+        uses: actions/upload-artifact@v6
+        with:
+          name: matrix-binary-${{ matrix.host }}-windows-x64
+          path: jni-results/windows-x64/libgdcc_probe.dll
+          if-no-files-found: error
+
+      - name: Upload JNI-generated windows-arm64 library
+        uses: actions/upload-artifact@v6
+        with:
+          name: matrix-binary-${{ matrix.host }}-windows-arm64
+          path: jni-results/windows-arm64/libgdcc_probe.dll
+          if-no-files-found: error
+
+      - name: Upload JNI-generated macos-x64 library
+        uses: actions/upload-artifact@v6
+        with:
+          name: matrix-binary-${{ matrix.host }}-macos-x64
+          path: jni-results/macos-x64/libgdcc_probe.dylib
+          if-no-files-found: error
+
+      - name: Upload JNI-generated macos-arm64 library
+        uses: actions/upload-artifact@v6
+        with:
+          name: matrix-binary-${{ matrix.host }}-macos-arm64
+          path: jni-results/macos-arm64/libgdcc_probe.dylib
+          if-no-files-found: error
+
       - name: Upload per-host probe logs and results
         if: always()
         uses: actions/upload-artifact@v6
@@ -123,7 +166,67 @@ jobs:
             jni-results/**/*.json
             jni-results/**/*.log
             jni-results/**/*.txt
+            jni-results/**/protocol.tsv
             **/hs_err_pid*.log
             build-jni/CMakeFiles/CMakeConfigureLog.yaml
             build-jni/CMakeCache.txt
+          if-no-files-found: warn
+
+  native-target:
+    name: Run both JNI-generated libraries on ${{ matrix.id }}
+    needs: jni
+    if: ${{ always() && !cancelled() }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - id: linux-x64
+            target: x86_64-linux-gnu.2.17
+            runner: ubuntu-24.04
+            architecture: x64
+          - id: linux-arm64
+            target: aarch64-linux-gnu.2.17
+            runner: ubuntu-24.04-arm
+            architecture: arm64
+          - id: windows-x64
+            target: x86_64-windows-gnu
+            runner: windows-2025
+            architecture: x64
+          - id: windows-arm64
+            target: aarch64-windows-gnu
+            runner: windows-11-arm
+            architecture: arm64
+          - id: macos-x64
+            target: x86_64-macos.11.0
+            runner: macos-15-intel
+            architecture: x64
+          - id: macos-arm64
+            target: aarch64-macos.11.0
+            runner: macos-15
+            architecture: arm64
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.13'
+          architecture: ${{ matrix.architecture }}
+      - uses: actions/download-artifact@v5
+        continue-on-error: true
+        with:
+          pattern: matrix-binary-*-${{ matrix.id }}
+          path: matrix-artifacts
+          merge-multiple: false
+      - name: Execute JNI-generated libraries in target-native Godot
+        run: python probe-zig-clang/run_godot_matrix.py --target ${{ matrix.target }} --artifacts matrix-artifacts --project godot --work matrix-native --expected-host linux-x64 --expected-host linux-arm64
+      - name: Upload native execution evidence
+        if: always()
+        uses: actions/upload-artifact@v6
+        with:
+          name: jni-native-evidence-${{ matrix.id }}
+          path: |
+            matrix-native/*.json
+            matrix-native/cases/*/*.json
+            matrix-native/cases/*/*.log
           if-no-files-found: warn

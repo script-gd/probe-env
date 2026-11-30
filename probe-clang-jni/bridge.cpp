@@ -19,6 +19,7 @@
 #include <llvm/Support/raw_ostream.h>
 #include <llvm/TargetParser/Host.h>
 #include <algorithm>
+#include <atomic>
 #include <cstdint>
 #include <cstring>
 #include <limits>
@@ -39,7 +40,7 @@ namespace {
 struct Result { int code = 1; bool canRunAgain = true; std::string diagnostics; };
 std::mutex gate;
 std::once_flag initTargets;
-bool poisoned = false;
+std::atomic<bool> poisoned{false};
 const lld::DriverDef drivers[] = {
     {lld::Gnu, &lld::elf::link}, {lld::WinLink, &lld::coff::link},
     {lld::MinGW, &lld::mingw::link}, {lld::Darwin, &lld::macho::link},
@@ -157,10 +158,16 @@ Result runNative(int op, const std::vector<std::string> &args) {
                 try {
                     if (op == 0) {
                         std::call_once(initTargets, [] {
-                            llvm::InitializeAllTargets();
-                            llvm::InitializeAllTargetMCs();
-                            llvm::InitializeAllAsmPrinters();
-                            llvm::InitializeAllAsmParsers();
+                            LLVMInitializeX86TargetInfo();
+                            LLVMInitializeX86Target();
+                            LLVMInitializeX86TargetMC();
+                            LLVMInitializeX86AsmPrinter();
+                            LLVMInitializeX86AsmParser();
+                            LLVMInitializeAArch64TargetInfo();
+                            LLVMInitializeAArch64Target();
+                            LLVMInitializeAArch64TargetMC();
+                            LLVMInitializeAArch64AsmPrinter();
+                            LLVMInitializeAArch64AsmParser();
                         });
                         result.code = clangCompile(argv, diagnostics);
                     } else if (op == 1) {
@@ -245,8 +252,10 @@ extern "C" JNIEXPORT jobject JNICALL Java_Probe_invoke(JNIEnv *env, jclass, jint
         return javaResult(env, runNative(op, args));
     } catch (const std::exception &e) {
         // All C++ exceptions are contained by native code; never cross JNI.
+        poisoned = true;
         return javaResult(env, {73, false, e.what()});
     } catch (...) {
+        poisoned = true;
         return javaResult(env, {73, false, "Unknown JNI bridge exception"});
     }
 }

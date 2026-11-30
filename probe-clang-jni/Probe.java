@@ -1,3 +1,4 @@
+import java.io.BufferedWriter;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
@@ -24,7 +25,16 @@ public final class Probe {
         };
     }
 
-    private static int executePlan(Path file) throws IOException {
+    // Do not multiplex machine-readable results with HotSpot/native logs.
+    // LLVM or VM background threads may print asynchronously, even halfway
+    // through a stdout line. Each result is durable before the next JNI call.
+    private static void record(BufferedWriter out, String line) throws IOException {
+        out.write(line);
+        out.newLine();
+        out.flush();
+    }
+
+    private static int executePlan(Path file, BufferedWriter protocol) throws IOException {
         List<String> lines = Files.readAllLines(file, StandardCharsets.UTF_8);
         int failures = 0;
         int cases = 0;
@@ -50,24 +60,32 @@ public final class Probe {
             if (result == null || result.diagnostics() == null)
                 throw new IllegalStateException("missing native result for " + label);
 
-            System.out.println("JNI_RESULT\t" + label + "\t" + result.code() + "\t"
+            record(protocol, "JNI_RESULT\t" + label + "\t" + result.code() + "\t"
                     + result.canRunAgain() + "\t" + encoder.encodeToString(result.diagnostics()));
             boolean passed = matches(expected, result);
-            System.out.println((passed ? "JNI_CASE_OK\t" : "JNI_CASE_FAIL\t") + label);
+            String check = (passed ? "JNI_CASE_OK\t" : "JNI_CASE_FAIL\t") + label;
+            record(protocol, check);
+            System.out.println(check);
             System.out.flush();
             if (!passed) ++failures;
         }
 
-        System.out.println("JAVA_ALIVE\t" + cases + "\t" + failures);
+        String alive = "JAVA_ALIVE\t" + cases + "\t" + failures;
+        record(protocol, alive);
+        System.out.println(alive);
         System.out.flush();
         return failures;
     }
 
     public static void main(String[] args) throws IOException {
-        if (args.length != 2)
-            throw new IllegalArgumentException("usage: Probe NATIVE_LIBRARY PLAN");
+        if (args.length != 3)
+            throw new IllegalArgumentException("usage: Probe NATIVE_LIBRARY PLAN PROTOCOL");
         Path library = Path.of(args[0]).toAbsolutePath().normalize();
-        System.load(library.toString());
-        if (executePlan(Path.of(args[1])) != 0) System.exit(1);
+        int failures;
+        try (BufferedWriter protocol = Files.newBufferedWriter(Path.of(args[2]), StandardCharsets.UTF_8)) {
+            System.load(library.toString());
+            failures = executePlan(Path.of(args[1]), protocol);
+        }
+        if (failures != 0) System.exit(1);
     }
 }

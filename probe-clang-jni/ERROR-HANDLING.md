@@ -96,14 +96,14 @@ HotSpot 会使用部分同步异常信号处理自己的 VM 操作，如隐式�
 
 HotSpot 提供 `libjsig` 信号链机制，能配合在 JVM 创建前启动/预装的共享库，让后续处理器不替换 JVM 的处理器，而是由 JVM 按其协议进行转发。但库存 CRC 的非上下文线程行为、全局状态、恢复方式并没有为这种场景设计；这不能成为通用 Java 库对调用者透明的安全保证。它还需要 JVM 启动环境配合，超出普通 JNI 库自身的控制范围。
 
-参考：[JDK 25 Signal Chaining](https://docs.oracle.com/en/java/javase/25/vm/signal-chaining.html)、[JDK 25 故障处理指南：Handle Signals and Exceptions](https://docs.oracle.com/en/java/javase/25/troubleshoot/handle-signals-and-exceptions.html)。
+参考：[JDK 25 Signal Chaining](https://docs.oracle.com/en/java/javase/25/vm/signal-chaining.html)、[JDK 25 故障处理指南：Handle Signals and Exceptions](https://docs.oracle.com/en/java/javase/25/troubleshoot/troubleshooting-guide.pdf)。
 
 ### 4.2 不调用 CRC.Enable 或 InitLLVM，仍可能安装信号处理器
 
 这是一条特别重要的正常编译路径：
 
 - Clang [CompilerInstance.cpp L887-L930](https://github.com/llvm/llvm-project/blob/llvmorg-20.1.8/clang/lib/Frontend/CompilerInstance.cpp#L887-L930) 默认输出可能先创建临时文件。
-- [Path.cpp L1327-L1350](https://github.com/llvm/llvm-project/blob/llvmorg-20.1.8/llvm/lib/Support/Path.cpp#L1327-L1350) 的 `TempFile::create` 在非 Windows 平台会调用 `RemoveFileOnSignal`。
+- [Path.cpp L1327-L1350](https://github.com/llvm/llvm-project/blob/llvmorg-20.1.8/llvm/lib/Support/Path.cpp#L1327-L1350) 的 `TempFile::create` 在非 Windows 平台会调用 `RemoveFileOnSignal`（Windows 文件删除属性设置失败时也会采用这一后备路径）。
 - [Unix/Signals.inc L445-L467](https://github.com/llvm/llvm-project/blob/llvmorg-20.1.8/llvm/lib/Support/Unix/Signals.inc#L445-L467) 的 `RemoveFileOnSignal` 和 `AddSignalHandler` 会触发全局 `RegisterHandlers`。
 - LLVM [ToolOutputFile.cpp](https://github.com/llvm/llvm-project/blob/llvmorg-20.1.8/llvm/lib/Support/ToolOutputFile.cpp) 与 [PrettyStackTrace.cpp L271-L284](https://github.com/llvm/llvm-project/blob/llvmorg-20.1.8/llvm/lib/Support/PrettyStackTrace.cpp#L271-L284) 还有其他类似路径。LLD 使用 LLVM 文件输出基础设施，因此也需要检查。
 
@@ -118,7 +118,7 @@ CLI 使用的 [InitLLVM.cpp L40-L59](https://github.com/llvm/llvm-project/blob/l
 - MSVC/clang-cl（定义 `_MSC_VER`）：`__try/__except` 保护特定栈帧，不安装 CRC 的全进程 VEH。
 - MinGW（未定义 `_MSC_VER`）：注册 VEH。这可能先于其他库的结构化异常处理逻辑抢占错误，而且其全局启用状态与线程级保存句柄的组合不适用于任意 JNI 并发。
 
-[JDK 25 troubleshooting guide](https://docs.oracle.com/en/java/javase/25/troubleshoot/handle-signals-and-exceptions.html) 说明 HotSpot 使用自己的异常处理机制，JNI 自定义结构化异常处理推荐局部 SEH；如果使用 VEH，应避免阻断 JVM 处理。
+[JDK 25 troubleshooting guide](https://docs.oracle.com/en/java/javase/25/troubleshoot/troubleshooting-guide.pdf) 说明 HotSpot 使用自己的异常处理机制，JNI 自定义结构化异常处理推荐局部 SEH；如果使用 VEH，应避免阻断 JVM 处理。
 
 还要注意，即使使用 scoped SEH，CRC 的构造函数仍调用 [Windows/Signals.inc L505-L522](https://github.com/llvm/llvm-project/blob/llvmorg-20.1.8/llvm/lib/Support/Windows/Signals.inc#L505-L522) 的 `DisableSystemDialogsOnCrash`，该函数会修改 CRT 的 SIGABRT 处理、abort/error mode。生产 JNI fork 应移除或隔离这种进程级副作用。
 

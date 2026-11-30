@@ -169,12 +169,13 @@ def write_plan(path: Path, cases: list[Case]) -> None:
     path.write_text("\n".join(case.line() for case in cases) + "\n", encoding="utf-8")
 
 
-def read_results(log: Path, directory: Path, cases: list[Case]) -> dict:
+def read_results(protocol: Path, directory: Path, cases: list[Case]) -> dict:
     results = {}
     checks = {}
     alive = None
     directory.mkdir()
-    for line in log.read_text(encoding="utf-8", errors="replace").splitlines():
+    lines = protocol.read_text(encoding="utf-8", errors="replace").splitlines() if protocol.is_file() else []
+    for line in lines:
         columns = line.split("\t")
         if columns[0] == "JNI_RESULT" and len(columns) == 5:
             _, label, code, again, encoded = columns
@@ -212,15 +213,20 @@ def run_plan(name: str, cases: list[Case], java: str, classes: Path,
     plan = directory / "plan.tsv"
     write_plan(plan, cases)
     log = directory / "java.log"
+    protocol = directory / "protocol.tsv"
     # The test intentionally interprets Java code, instead of making broad
     # compatibility claims for LLVM's experimental stock crash recovery with
     # all HotSpot JIT signal paths. Xcheck:jni detects JNI contract mistakes.
-    code = run([java, "-Xint", "-Xcheck:jni", "-cp", str(classes), "Probe",
-                str(library), str(plan)], directory, log, timeout=600, echo=False)
-    report = read_results(log, directory / "results", cases)
-    report.update(exit_code=code, plan=str(plan), log=str(log))
-    report["jni_warnings_detected"] = "WARNING in native method" in log.read_text(
-        encoding="utf-8", errors="replace")
+    code = run([java, "-Xint", "-Xcheck:jni", "--enable-native-access=ALL-UNNAMED",
+                "-cp", str(classes), "Probe", str(library), str(plan), str(protocol)],
+               directory, log, timeout=600, echo=False)
+    report = read_results(protocol, directory / "results", cases)
+    report.update(exit_code=code, plan=str(plan), log=str(log), protocol=str(protocol))
+    console = log.read_text(encoding="utf-8", errors="replace")
+    report["jni_warnings_detected"] = "WARNING in native method" in console
+    report["signal_handler_warnings"] = sorted(set(re.findall(
+        r"Warning: (SIG\w+) handler modified!", console)))
+    report["protocol_assertions_passed"] = report["passed"]
     report["passed"] &= code == 0 and not report["jni_warnings_detected"]
     if not report["passed"]:
         print(f"Java plan {name} failed; inspect {log}", file=sys.stderr, flush=True)
@@ -314,10 +320,28 @@ def main() -> int:
     # Fatal controls are separate, disposable JVMs. A real crash is not tested
     # inside any JVM whose successful outputs are relied on later.
     fatal_reports = {}
-    for name, op in (("fatal-jvm", OP_FATAL), ("exit-jvm", OP_EXIT)):
+    # A real LLD error path (not just a synthetic LLVM fatal call): Mach-O
+    # disallows -undefined warning in its default two-level namespace. LLVM
+    # 20.1.8 reports this via lld's fatal(), so canRunAgain must be false.
+    macho_entry = next((x for x in entries if x["target_id"] == "macos-x64"
+                        and x["status"] == "prepared"), None)
+    macho_object = ()
+    if macho_entry:
+        candidate = Path(macho_entry["object_paths"][0])
+        if candidate.is_file():
+            macho_object = (str(candidate),)
+    lld_fatal_argv = ("ld64.lld", "-dylib", "-arch", "x86_64",
+                      "-platform_version", "macos", "11.0", "15.5",
+                      "-undefined", "warning", "-o", str(out / "fatal-macho.dylib"),
+                      *macho_object)
+    for name, trigger in (
+        ("fatal-jvm", Case("trigger", OP_FATAL, "fatal")),
+        ("exit-jvm", Case("trigger", OP_EXIT, "fatal")),
+        ("lld-fatal-jvm", Case("trigger", OP_LLD, "fatal", lld_fatal_argv)),
+    ):
         fatal_reports[name] = run_plan(name, [
             Case("signal-before", OP_SNAPSHOT, "snapshot"),
-            Case("trigger", op, "fatal"),
+            trigger,
             Case("poison-reject-clang", OP_CLANG, "poisoned", bad_compile.argv),
             Case("poison-reject-lld", OP_LLD, "poisoned", bad_link.argv),
         ], java, classes, library, out)
@@ -386,7 +410,7 @@ def main() -> int:
         "targets": entries, "normal_jvm": normal, **fatal_reports,
         "native_godot": native,
         "scope": {
-            "java_mode": ["-Xint", "-Xcheck:jni"],
+            "java_mode": ["-Xint", "-Xcheck:jni", "--enable-native-access=ALL-UNNAMED"],
             "uses_stock_crash_recovery": True,
             "real_segmentation_fault_recovery_claimed": False,
             "all_six_targets": len(targets) == len(TARGETS),
