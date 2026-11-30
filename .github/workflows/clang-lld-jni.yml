@@ -1,0 +1,129 @@
+name: GDCC Clang and LLD in-process JNI probe
+
+on:
+  push:
+    branches:
+      - probe-clang-zig-cross
+    paths:
+      - '.github/workflows/clang-lld-jni.yml'
+      - 'probe-clang-jni/**'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: clang-lld-jni-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  jni:
+    name: JNI on ${{ matrix.host }} (JDK 25, LLVM 20.1.8)
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 35
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - host: linux-x64
+            runner: ubuntu-24.04
+            architecture: x64
+          - host: linux-arm64
+            runner: ubuntu-24.04-arm
+            architecture: arm64
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.13'
+          architecture: ${{ matrix.architecture }}
+      - uses: actions/setup-java@v5
+        with:
+          java-version: '25'
+          distribution: temurin
+          architecture: ${{ matrix.architecture }}
+
+      - name: Install same-version native LLVM, Clang and LLD development libraries
+        shell: bash
+        run: |
+          set -euxo pipefail
+          curl -fsSL --retry 3 https://apt.llvm.org/llvm-snapshot.gpg.key |
+            sudo gpg --dearmor --yes -o /usr/share/keyrings/apt-llvm.gpg
+          echo 'deb [signed-by=/usr/share/keyrings/apt-llvm.gpg] https://apt.llvm.org/noble/ llvm-toolchain-noble-20 main' |
+            sudo tee /etc/apt/sources.list.d/llvm-20.list
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            clang-20 lld-20 llvm-20 llvm-20-dev libclang-20-dev libclang-cpp20-dev liblld-20-dev \
+            cmake ninja-build libffi-dev libedit-dev libxml2-dev libzstd-dev zlib1g-dev
+          {
+            /usr/lib/llvm-20/bin/llvm-config --version
+            /usr/lib/llvm-20/bin/clang --version
+            /usr/lib/llvm-20/bin/ld.lld --version
+            java -version
+            javac -version
+            uname -a
+            dpkg-query -W -f='${Package} ${Version}\n' \
+              clang-20 lld-20 llvm-20-dev libclang-20-dev libclang-cpp20-dev liblld-20-dev
+            dpkg -L liblld-20-dev
+          } 2>&1 | tee jni-environment.log
+
+      - name: Install pinned native Zig and verify toolchain
+        shell: bash
+        run: |
+          set -euxo pipefail
+          python probe-zig-clang/setup_matrix_tools.py \
+            --host "${{ matrix.host }}" --llvm-bin /usr/lib/llvm-20/bin \
+            --work matrix-tools --out matrix-tools.json
+
+      - name: Configure JNI bridge
+        shell: bash
+        run: |
+          set -euxo pipefail
+          cmake -S probe-clang-jni -B build-jni -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_C_COMPILER=/usr/lib/llvm-20/bin/clang \
+            -DCMAKE_CXX_COMPILER=/usr/lib/llvm-20/bin/clang++ \
+            -DLLVM_DIR=/usr/lib/llvm-20/lib/cmake/llvm \
+            -DClang_DIR=/usr/lib/llvm-20/lib/cmake/clang \
+            -DLLD_DIR=/usr/lib/llvm-20/lib/cmake/lld \
+            2>&1 | tee jni-cmake.log
+
+      - name: Build JNI shared library
+        shell: bash
+        run: |
+          set -euxo pipefail
+          cmake --build build-jni --verbose --parallel 2 2>&1 | tee jni-build.log
+          test -f build-jni/lib/libgdcc_jni_probe.so
+          {
+            file build-jni/lib/libgdcc_jni_probe.so
+            ls -lh build-jni/lib/libgdcc_jni_probe.so
+            ldd build-jni/lib/libgdcc_jni_probe.so
+            /usr/lib/llvm-20/bin/llvm-readobj --file-headers --dynamic-table \
+              build-jni/lib/libgdcc_jni_probe.so
+          } 2>&1 | tee jni-native-library.log
+
+      - name: Execute JNI compilation, linking and recovery probes
+        shell: bash
+        run: |
+          set -euxo pipefail
+          ulimit -c 0
+          python -u probe-clang-jni/run_jni_probe.py \
+            --native-lib build-jni/lib/libgdcc_jni_probe.so \
+            --tools matrix-tools.json --out jni-results \
+            2>&1 | tee jni-run.log
+
+      - name: Upload per-host probe logs and results
+        if: always()
+        uses: actions/upload-artifact@v6
+        with:
+          name: clang-lld-jni-evidence-${{ matrix.host }}
+          path: |
+            jni-*.log
+            matrix-tools.json
+            jni-results/**/*.json
+            jni-results/**/*.log
+            jni-results/**/*.txt
+            **/hs_err_pid*.log
+            build-jni/CMakeFiles/CMakeConfigureLog.yaml
+            build-jni/CMakeCache.txt
+          if-no-files-found: warn

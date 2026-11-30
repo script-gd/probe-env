@@ -1,0 +1,252 @@
+// Feasibility probe for LLVM 20.1.8 C++ APIs in a JVM. Not a production sandbox.
+#include <jni.h>
+#include <clang/Basic/Diagnostic.h>
+#include <clang/Basic/DiagnosticOptions.h>
+#include <clang/CodeGen/CodeGenAction.h>
+#include <clang/Driver/Compilation.h>
+#include <clang/Driver/Driver.h>
+#include <clang/Driver/Job.h>
+#include <clang/Frontend/CompilerInstance.h>
+#include <clang/Frontend/CompilerInvocation.h>
+#include <clang/Frontend/TextDiagnosticPrinter.h>
+#include <lld/Common/Driver.h>
+#include <llvm/ADT/ArrayRef.h>
+#include <llvm/Support/CrashRecoveryContext.h>
+#include <llvm/Support/ErrorHandling.h>
+#include <llvm/Support/Process.h>
+#include <llvm/Support/TargetSelect.h>
+#include <llvm/Support/VirtualFileSystem.h>
+#include <llvm/Support/raw_ostream.h>
+#include <llvm/TargetParser/Host.h>
+#include <algorithm>
+#include <cstdint>
+#include <cstring>
+#include <limits>
+#include <mutex>
+#include <string>
+#include <thread>
+#include <vector>
+#ifndef _WIN32
+#include <signal.h>
+#endif
+
+LLD_HAS_DRIVER(elf)
+LLD_HAS_DRIVER(coff)
+LLD_HAS_DRIVER(mingw)
+LLD_HAS_DRIVER(macho)
+
+namespace {
+struct Result { int code = 1; bool canRunAgain = true; std::string diagnostics; };
+std::mutex gate;
+std::once_flag initTargets;
+bool poisoned = false;
+const lld::DriverDef drivers[] = {
+    {lld::Gnu, &lld::elf::link}, {lld::WinLink, &lld::coff::link},
+    {lld::MinGW, &lld::mingw::link}, {lld::Darwin, &lld::macho::link},
+};
+
+// The handler is process-global. It is installed only while the serialized
+// test operation is active. Never call Java or throw a C++ exception from it.
+struct FatalState { char message[1024] = {}; };
+void fatalHandler(void *opaque, const char *reason, bool) {
+    auto *state = static_cast<FatalState *>(opaque);
+    if (auto *context = llvm::CrashRecoveryContext::GetCurrent()) {
+        const auto n = std::min(std::strlen(reason), sizeof(state->message) - 1);
+        std::memcpy(state->message, reason, n);
+        state->message[n] = '\0';
+        context->HandleExit(71);
+    }
+    // Fatal on another LLVM thread cannot be caught by this TLS context.
+    // Returning deliberately leaves LLVM's normal abort/exit behavior intact.
+}
+
+std::vector<const char *> ptrs(const std::vector<std::string> &args) {
+    std::vector<const char *> out;
+    out.reserve(args.size());
+    for (const auto &s : args) out.push_back(s.c_str());
+    return out;
+}
+
+int clangCompile(llvm::ArrayRef<const char *> argv, llvm::raw_ostream &log) {
+    if (argv.size() < 2) { log << "Missing Clang driver argv\n"; return 2; }
+    // The only supported operation is a trusted one-TU C object compilation.
+    // Do not call Driver::ExecuteCompilation(), driver main, or cc1_main.
+    llvm::IntrusiveRefCntPtr<clang::DiagnosticOptions> driverOptions(new clang::DiagnosticOptions());
+    llvm::IntrusiveRefCntPtr<clang::DiagnosticIDs> ids(new clang::DiagnosticIDs());
+    clang::TextDiagnosticPrinter driverPrinter(log, driverOptions.get());
+    clang::DiagnosticsEngine driverDiags(ids, driverOptions.get(), &driverPrinter, false);
+    clang::driver::Driver driver(argv[0], llvm::sys::getDefaultTargetTriple(), driverDiags);
+    std::unique_ptr<clang::driver::Compilation> plan(driver.BuildCompilation(argv));
+    if (!plan || plan->containsError() || driverDiags.hasErrorOccurred()) return 1;
+    if (plan->getJobs().size() != 1) {
+        log << "Expected exactly one compiler job, never an external job\n"; return 2;
+    }
+    const auto &job = *plan->getJobs().begin();
+    llvm::ArrayRef<const char *> cc1(job.getArguments());
+    if (cc1.empty() || llvm::StringRef(cc1.front()) != "-cc1") {
+        log << "Expected integrated Clang frontend job\n"; return 2;
+    }
+    // User-facing production API must construct an allowlisted set of options;
+    // this internal probe only replays commands produced by the trusted fixture.
+    for (const char *arg : cc1) {
+        llvm::StringRef s(arg);
+        if (s == "-mllvm" || s == "-load" || s == "-plugin" || s == "-add-plugin" ||
+            s.starts_with("-fpass-plugin=") || s.starts_with("-flto")) {
+            log << "Unsupported global/plugin/LTO option: " << s << '\n'; return 2;
+        }
+    }
+    auto invocation = std::make_shared<clang::CompilerInvocation>();
+    if (!clang::CompilerInvocation::CreateFromArgs(*invocation, cc1.drop_front(), driverDiags, argv[0]))
+        return 1;
+    if (invocation->getFrontendOpts().ProgramAction != clang::frontend::EmitObj) {
+        log << "Only EmitObj is supported\n"; return 2;
+    }
+    // The CLI defaults to intentionally leaking compiler state at process exit.
+    invocation->getFrontendOpts().DisableFree = false;
+    invocation->getCodeGenOpts().DisableFree = false;
+    clang::CompilerInstance compiler;
+    compiler.setInvocation(invocation);
+    compiler.setVerboseOutputStream(log);
+    auto fs = llvm::vfs::getRealFileSystem();
+    compiler.createDiagnostics(*fs, new clang::TextDiagnosticPrinter(log, &compiler.getDiagnosticOpts()));
+    if (!compiler.hasDiagnostics()) return 1;
+    clang::EmitObjAction action;
+    const bool ok = compiler.ExecuteAction(action);
+    return ok && !compiler.getDiagnostics().hasErrorOccurred() ? 0 : 1;
+}
+
+std::string signalSnapshot() {
+    std::string result;
+    llvm::raw_string_ostream out(result);
+#ifndef _WIN32
+    // Check actual signal dispositions; do not modify or intentionally trigger them.
+    for (int sig : {SIGSEGV, SIGBUS, SIGILL, SIGFPE, SIGABRT, SIGTRAP, SIGPIPE, SIGINT, SIGTERM}) {
+        struct sigaction sa{};
+        if (sigaction(sig, nullptr, &sa) == 0) {
+            out << sig << ":handler=" << static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(sa.sa_sigaction))
+                << ",flags=" << static_cast<unsigned>(sa.sa_flags) << ",mask=";
+            for (int n = 1; n < NSIG; ++n) if (sigismember(&sa.sa_mask, n) == 1) out << n << ',';
+            out << '\n';
+        }
+    }
+#else
+    out << "POSIX signal snapshot unavailable on Windows\n";
+#endif
+    return result;
+}
+
+Result runNative(int op, const std::vector<std::string> &args) {
+    if (poisoned) return {-100, false, "Native toolchain poisoned: restart the engine process"};
+    if (op == 4) return {0, true, signalSnapshot()};
+    if (op < 0 || op > 3) return {2, true, "Unknown probe operation"};
+    Result result;
+    auto argv = ptrs(args);
+    // All native library calls are on a native thread (no JNIEnv on it). This
+    // does NOT isolate native memory or process-global signal dispositions.
+    std::thread worker([&] {
+        FatalState fatal;
+        llvm::raw_string_ostream diagnostics(result.diagnostics);
+        // STOCK LLVM CRC changes process signal handlers: TEST ONLY. The JVM
+        // running this probe is disposable, not the application's JVM.
+        llvm::CrashRecoveryContext::Enable();
+        llvm::install_fatal_error_handler(fatalHandler, &fatal);
+        {
+            llvm::CrashRecoveryContext crc;
+            crc.DumpStackAndCleanupOnFailure = false;
+            const bool returned = crc.RunSafely([&] {
+                try {
+                    if (op == 0) {
+                        std::call_once(initTargets, [] {
+                            llvm::InitializeAllTargets();
+                            llvm::InitializeAllTargetMCs();
+                            llvm::InitializeAllAsmPrinters();
+                            llvm::InitializeAllAsmParsers();
+                        });
+                        result.code = clangCompile(argv, diagnostics);
+                    } else if (op == 1) {
+                        if (argv.empty()) { result.code = 2; diagnostics << "Missing LLD argv\n"; return; }
+                        // Both LLD output streams are captured. lldMain handles
+                        // its own nested CRC and global CommonLinkerContext.
+                        auto linkArgs = argv;
+                        const llvm::StringRef program = argv.front();
+                        // Limit the linker worker pool in this controlled probe.
+                        linkArgs.push_back(program.ends_with("lld-link") ? "/threads:1" : "--threads=1");
+                        auto linked = lld::lldMain(linkArgs, diagnostics, diagnostics, drivers);
+                        result.code = linked.retCode;
+                        result.canRunAgain = linked.canRunAgain;
+                    } else if (op == 2) {
+                        llvm::report_fatal_error("JNI probe: explicit LLVM fatal error", false);
+                    } else {
+                        llvm::sys::Process::Exit(72);
+                    }
+                } catch (const std::exception &e) {
+                    result.code = 73; result.canRunAgain = false;
+                    diagnostics << "C++ exception at bridge boundary: " << e.what() << '\n';
+                } catch (...) {
+                    result.code = 73; result.canRunAgain = false;
+                    diagnostics << "Unknown C++ exception at bridge boundary\n";
+                }
+            });
+            if (!returned) {
+                result.code = crc.RetCode;
+                result.canRunAgain = false;
+                diagnostics << "CRC stopped native operation; code=" << crc.RetCode << '\n';
+            }
+        }
+        llvm::remove_fatal_error_handler();
+        llvm::CrashRecoveryContext::Disable();
+        if (fatal.message[0]) diagnostics << "LLVM fatal: " << fatal.message << '\n';
+        if (!result.canRunAgain) diagnostics << "Native engine marked poisoned\n";
+    });
+    worker.join();
+    if (!result.canRunAgain) poisoned = true;
+    return result;
+}
+
+jobject javaResult(JNIEnv *env, const Result &result) {
+    jclass type = env->FindClass("Probe$Result");
+    if (!type) return nullptr;
+    jmethodID ctor = env->GetMethodID(type, "<init>", "(IZ[B)V");
+    if (!ctor) return nullptr;
+    if (result.diagnostics.size() > static_cast<size_t>(std::numeric_limits<jsize>::max())) {
+        env->ThrowNew(env->FindClass("java/lang/IllegalStateException"), "Diagnostics too large");
+        return nullptr;
+    }
+    jbyteArray bytes = env->NewByteArray(static_cast<jsize>(result.diagnostics.size()));
+    if (!bytes) return nullptr;
+    if (!result.diagnostics.empty()) {
+        env->SetByteArrayRegion(bytes, 0, static_cast<jsize>(result.diagnostics.size()),
+                               reinterpret_cast<const jbyte *>(result.diagnostics.data()));
+        if (env->ExceptionCheck()) return nullptr;
+    }
+    return env->NewObject(type, ctor, static_cast<jint>(result.code),
+                          static_cast<jboolean>(result.canRunAgain), bytes);
+}
+} // namespace
+
+extern "C" JNIEXPORT jobject JNICALL Java_Probe_invoke(JNIEnv *env, jclass, jint op, jobjectArray inputs) {
+    try {
+        std::vector<std::string> args;
+        if (!inputs) return javaResult(env, {2, true, "Null argument array"});
+        const jsize count = env->GetArrayLength(inputs);
+        for (jsize i = 0; i < count; ++i) {
+            auto item = static_cast<jbyteArray>(env->GetObjectArrayElement(inputs, i));
+            if (env->ExceptionCheck()) return nullptr;
+            if (!item) return javaResult(env, {2, true, "Null argument"});
+            const jsize n = env->GetArrayLength(item);
+            std::string arg(static_cast<size_t>(n), '\0');
+            if (n) env->GetByteArrayRegion(item, 0, n, reinterpret_cast<jbyte *>(arg.data()));
+            env->DeleteLocalRef(item);
+            if (env->ExceptionCheck()) return nullptr;
+            if (arg.find('\0') != std::string::npos) return javaResult(env, {2, true, "NUL in argv"});
+            args.push_back(std::move(arg));
+        }
+        std::lock_guard<std::mutex> lock(gate);
+        return javaResult(env, runNative(op, args));
+    } catch (const std::exception &e) {
+        // All C++ exceptions are contained by native code; never cross JNI.
+        return javaResult(env, {73, false, e.what()});
+    } catch (...) {
+        return javaResult(env, {73, false, "Unknown JNI bridge exception"});
+    }
+}
