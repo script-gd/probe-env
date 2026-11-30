@@ -173,6 +173,7 @@ def read_results(protocol: Path, directory: Path, cases: list[Case]) -> dict:
     results = {}
     checks = {}
     alive = None
+    stress = None
     directory.mkdir()
     lines = protocol.read_text(encoding="utf-8", errors="replace").splitlines() if protocol.is_file() else []
     for line in lines:
@@ -194,6 +195,9 @@ def read_results(protocol: Path, directory: Path, cases: list[Case]) -> dict:
             checks[columns[1]] = columns[0] == "JNI_CASE_OK"
         elif columns[0] == "JAVA_ALIVE" and len(columns) == 3:
             alive = {"cases": int(columns[1]), "failures": int(columns[2])}
+        elif columns[0] == "JAVA_STRESS" and len(columns) == 5:
+            stress = dict(zip(("iterations", "null_checks", "gc_requests", "checksum"),
+                              map(int, columns[1:])))
     expected = {case.label for case in cases}
     # Require every result *and* every Java assertion to be present.
     labels_ok = set(results) == expected and set(checks) == expected
@@ -201,24 +205,29 @@ def read_results(protocol: Path, directory: Path, cases: list[Case]) -> dict:
               and alive == {"cases": len(cases), "failures": 0})
     for label, result in results.items():
         result["java_assertion_passed"] = checks.get(label, False)
-    return {"passed": passed, "java_alive": alive, "results": results,
+    return {"passed": passed, "java_alive": alive, "java_stress": stress, "results": results,
             "missing_results": sorted(expected - set(results)),
             "missing_checks": sorted(expected - set(checks))}
 
 
 def run_plan(name: str, cases: list[Case], java: str, classes: Path,
-             library: Path, out: Path) -> dict:
+             library: Path, out: Path, *, jit: bool = False,
+             require_signal_clean: bool = False, stress: bool = False) -> dict:
     directory = out / name
     directory.mkdir()
     plan = directory / "plan.tsv"
     write_plan(plan, cases)
     log = directory / "java.log"
     protocol = directory / "protocol.tsv"
-    # The test intentionally interprets Java code, instead of making broad
-    # compatibility claims for LLVM's experimental stock crash recovery with
-    # all HotSpot JIT signal paths. Xcheck:jni detects JNI contract mistakes.
-    code = run([java, "-Xint", "-Xcheck:jni", "--enable-native-access=ALL-UNNAMED",
-                "-cp", str(classes), "Probe", str(library), str(plan), str(protocol)],
+    # Stock CRC is tested in interpreted Java only; patched builds may
+    # explicitly require normal JIT and stress Java execution concurrently.
+    jvm_args = ["-Xcheck:jni", "--enable-native-access=ALL-UNNAMED"]
+    if not jit:
+        jvm_args.insert(0, "-Xint")
+    if stress:
+        jvm_args.extend(["-Dgdcc.probe.stress=true", "-Xmx256m"])
+    code = run([java, *jvm_args, "-cp", str(classes), "Probe",
+                str(library), str(plan), str(protocol)],
                directory, log, timeout=600, echo=False)
     report = read_results(protocol, directory / "results", cases)
     report.update(exit_code=code, plan=str(plan), log=str(log), protocol=str(protocol))
@@ -227,7 +236,20 @@ def run_plan(name: str, cases: list[Case], java: str, classes: Path,
     report["signal_handler_warnings"] = sorted(set(re.findall(
         r"Warning: (SIG\w+) handler modified!", console)))
     report["protocol_assertions_passed"] = report["passed"]
+    before, after = (report["results"].get(label)
+                     for label in ("signal-before", "signal-after"))
+    report["signal_snapshots_equal"] = (
+        Path(before["diagnostics"]).read_bytes() == Path(after["diagnostics"]).read_bytes()
+        if before and after else None)
     report["passed"] &= code == 0 and not report["jni_warnings_detected"]
+    if stress:
+        observed = report["java_stress"] or {}
+        report["passed"] &= (observed.get("iterations", 0) > 0
+                             and observed.get("null_checks", 0) > 0
+                             and observed.get("gc_requests", 0) > 0)
+    if require_signal_clean:
+        report["passed"] &= (report["signal_snapshots_equal"] is True
+                             and not report["signal_handler_warnings"])
     if not report["passed"]:
         print(f"Java plan {name} failed; inspect {log}", file=sys.stderr, flush=True)
     write_json(directory / "result.json", report)
@@ -245,6 +267,12 @@ def main() -> int:
                         help="Restrict local experiments; default covers all six targets")
     parser.add_argument("--skip-godot", action="store_true",
                         help="Skip native Godot execution (incomplete local experiment)")
+    parser.add_argument("--jit", action="store_true",
+                        help="Use normal HotSpot JIT + background Java/GC stress (patched build)")
+    parser.add_argument("--require-signal-clean", action="store_true",
+                        help="Fail if snapshot differs or HotSpot reports modified handlers")
+    parser.add_argument("--repeat", type=int, default=0,
+                        help="Additional tiny C object + ELF link repetitions in normal JVM")
     args = parser.parse_args()
     out = args.out.resolve()
     out.mkdir(parents=True, exist_ok=False)
@@ -300,23 +328,38 @@ def main() -> int:
     if not good_cases:
         print("No reference builds available; negative and fatal cases will still run.",
               file=sys.stderr)
+    # Controlled tiny translation unit, no system headers or runtime calls,
+    # used only to increase repeated JNI call coverage on patched Linux.
+    repeated = []
+    if args.repeat:
+        if args.repeat < 0 or args.repeat > 500 or host_os != "linux":
+            parser.error("--repeat is limited to 0..500 on Linux hosts")
+        source = out / "repeat.c"
+        source.write_text("int gdcc_repeat(void) { return 42; }\n", encoding="utf-8")
+        obj = out / "repeat.o"
+        so = out / "repeat.so"
+        for i in range(args.repeat):
+            repeated += [
+                Case(f"repeat-{i:03d}-compile", OP_CLANG, "ok",
+                     (tools["clang"], "--no-default-config", "-x", "c", "-O2", "-fPIC",
+                      "-c", str(source), "-o", str(obj))),
+                Case(f"repeat-{i:03d}-link", OP_LLD, "ok",
+                     ("ld.lld", "-shared", "--no-undefined", str(obj), "-o", str(so))),
+            ]
     normal_cases = [
         Case("signal-before", OP_SNAPSHOT, "snapshot"),
         bad_compile, bad_link,
         *good_cases,
+        *repeated,
         Case("bad-c-after-success", OP_CLANG, "error", bad_compile.argv),
         Case("bad-link-after-success", OP_LLD, "error", bad_link.argv),
         Case("signal-after", OP_SNAPSHOT, "snapshot"),
     ]
     # At least one successful replay follows the errors in the same JVM.
     # The final bad cases also show that later reuse does not hide diagnostics.
-    normal = run_plan("normal-jvm", normal_cases, java, classes, library, out)
-    before = normal["results"].get("signal-before")
-    after = normal["results"].get("signal-after")
-    normal["signal_snapshots_equal"] = (
-        Path(before["diagnostics"]).read_bytes() == Path(after["diagnostics"]).read_bytes()
-        if before and after else None
-    )
+    normal = run_plan("normal-jvm", normal_cases, java, classes, library, out,
+                      jit=args.jit, require_signal_clean=args.require_signal_clean,
+                      stress=args.jit)
     # Fatal controls are separate, disposable JVMs. A real crash is not tested
     # inside any JVM whose successful outputs are relied on later.
     fatal_reports = {}
@@ -344,7 +387,9 @@ def main() -> int:
             trigger,
             Case("poison-reject-clang", OP_CLANG, "poisoned", bad_compile.argv),
             Case("poison-reject-lld", OP_LLD, "poisoned", bad_link.argv),
-        ], java, classes, library, out)
+            Case("signal-after", OP_SNAPSHOT, "snapshot"),
+        ], java, classes, library, out, jit=args.jit,
+            require_signal_clean=args.require_signal_clean)
 
     # Validate final binaries using the previous inspection helper. All six
     # static checks are performed even though Godot can only load the host's
@@ -410,8 +455,10 @@ def main() -> int:
         "targets": entries, "normal_jvm": normal, **fatal_reports,
         "native_godot": native,
         "scope": {
-            "java_mode": ["-Xint", "-Xcheck:jni", "--enable-native-access=ALL-UNNAMED"],
-            "uses_stock_crash_recovery": True,
+            "java_mode": (["-Xint"] if not args.jit else []) + ["-Xcheck:jni", "--enable-native-access=ALL-UNNAMED"],
+            "require_signal_clean": args.require_signal_clean,
+            "additional_repeats": args.repeat,
+            "background_java_stress": args.jit,
             "real_segmentation_fault_recovery_claimed": False,
             "all_six_targets": len(targets) == len(TARGETS),
             "godot_skipped": args.skip_godot,

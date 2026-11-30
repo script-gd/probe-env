@@ -1,0 +1,100 @@
+diff --git a/llvm/lib/Support/Unix/Signals.inc b/llvm/lib/Support/Unix/Signals.inc
+--- a/llvm/lib/Support/Unix/Signals.inc
++++ b/llvm/lib/Support/Unix/Signals.inc
+@@ -289,6 +289,12 @@
+ #endif
+ 
+ static void RegisterHandlers() { // Not signal-safe.
++#if defined(LLVM_GDCC_EMBEDDED) && LLVM_GDCC_EMBEDDED
++  // The embedding process owns signal dispositions and its alternate stack.
++  // Keep the caller's temporary-file bookkeeping without installing hooks.
++  return;
++#endif
++
+   // The mutex prevents other threads from registering handlers while we're
+   // doing it. We also have to protect the handlers and their count because
+   // a signal handler could fire while we're registering handlers.
+@@ -880,6 +886,11 @@
+ /// process, print a stack trace and then exit.
+ void llvm::sys::PrintStackTraceOnErrorSignal(StringRef Argv0,
+                                              bool DisableCrashReporting) {
++#if defined(LLVM_GDCC_EMBEDDED) && LLVM_GDCC_EMBEDDED
++  // In particular, do not change the host's Mach exception ports on Darwin.
++  return;
++#endif
++
+   ::Argv0 = Argv0;
+ 
+   AddSignalHandler(PrintStackTraceSignalHandler, nullptr);
+diff --git a/llvm/lib/Support/Windows/Signals.inc b/llvm/lib/Support/Windows/Signals.inc
+--- a/llvm/lib/Support/Windows/Signals.inc
++++ b/llvm/lib/Support/Windows/Signals.inc
+@@ -441,6 +441,14 @@
+ }
+ 
+ static void RegisterHandler() {
++#if defined(LLVM_GDCC_EMBEDDED) && LLVM_GDCC_EMBEDDED
++  // Preserve the lock protocol required by the caller without installing an
++  // unhandled-exception filter or a console control handler.
++  InitializeThreading();
++  EnterCriticalSection(&CriticalSection);
++  return;
++#endif
++
+   // If we cannot load up the APIs (which would be unexpected as they should
+   // exist on every version of Windows we support), we will bail out since
+   // there would be nothing to report.
+@@ -503,6 +511,11 @@
+ }
+ 
+ void sys::DisableSystemDialogsOnCrash() {
++#if defined(LLVM_GDCC_EMBEDDED) && LLVM_GDCC_EMBEDDED
++  // Do not alter CRT signal/abort handlers or the host process error mode.
++  return;
++#endif
++
+   // Crash to stack trace handler on abort.
+   signal(SIGABRT, HandleAbort);
+ 
+@@ -525,6 +538,11 @@
+ /// process, print a stack trace and then exit.
+ void sys::PrintStackTraceOnErrorSignal(StringRef Argv0,
+                                        bool DisableCrashReporting) {
++#if defined(LLVM_GDCC_EMBEDDED) && LLVM_GDCC_EMBEDDED
++  // The host owns crash reporting and top-level exception handlers.
++  return;
++#endif
++
+   ::Argv0 = Argv0;
+ 
+   if (DisableCrashReporting || getenv("LLVM_DISABLE_CRASH_REPORT"))
+diff --git a/llvm/lib/Support/Unix/Process.inc b/llvm/lib/Support/Unix/Process.inc
+--- a/llvm/lib/Support/Unix/Process.inc
++++ b/llvm/lib/Support/Unix/Process.inc
+@@ -126,6 +126,11 @@
+ // their operation. To prevent the disk from filling up, this function
+ // does what's necessary to prevent their generation.
+ void Process::PreventCoreFiles() {
++#if defined(LLVM_GDCC_EMBEDDED) && LLVM_GDCC_EMBEDDED
++  // The host owns process crash reporting and resource/error-mode settings.
++  return;
++#endif
++
+   struct rlimit rlim;
+   getrlimit(RLIMIT_CORE, &rlim);
+ #ifdef __linux__
+diff --git a/llvm/lib/Support/Windows/Process.inc b/llvm/lib/Support/Windows/Process.inc
+--- a/llvm/lib/Support/Windows/Process.inc
++++ b/llvm/lib/Support/Windows/Process.inc
+@@ -99,6 +99,11 @@
+ // their operation. To prevent the disk from filling up, this configuration
+ // item does what's necessary to prevent their generation.
+ void Process::PreventCoreFiles() {
++#if defined(LLVM_GDCC_EMBEDDED) && LLVM_GDCC_EMBEDDED
++  // The host owns process crash reporting and resource/error-mode settings.
++  return;
++#endif
++
+   // Windows does have the concept of core files, called minidumps.  However,
+   // disabling minidumps for a particular application extends past the lifetime
+   // of that application, which is the incorrect behavior for this API.

@@ -1,0 +1,153 @@
+name: GDCC JNI with patched LLVM signal handling
+
+on:
+  push:
+    branches:
+      - probe-clang-zig-cross
+    paths:
+      - '.github/workflows/clang-lld-jni-patched.yml'
+      - 'probe-clang-jni/**'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: clang-lld-jni-patched-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  patched-static-jni:
+    name: Linux x64 JDK 25, patched static LLVM 20.1.8
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.13'
+          architecture: x64
+      - uses: actions/setup-java@v5
+        with:
+          java-version: '25'
+          distribution: temurin
+          architecture: x64
+
+      - name: Install same-version native LLVM, Clang and LLD static development libraries
+        shell: bash
+        run: |
+          set -euxo pipefail
+          curl -fsSL --retry 3 https://apt.llvm.org/llvm-snapshot.gpg.key |
+            sudo gpg --dearmor --yes -o /usr/share/keyrings/apt-llvm.gpg
+          echo 'deb [signed-by=/usr/share/keyrings/apt-llvm.gpg] https://apt.llvm.org/noble/ llvm-toolchain-noble-20 main' |
+            sudo tee /etc/apt/sources.list.d/llvm-20.list
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            clang-20 lld-20 llvm-20 llvm-20-dev libclang-20-dev libclang-cpp20-dev liblld-20-dev libpolly-20-dev \
+            cmake ninja-build libffi-dev libedit-dev libxml2-dev libzstd-dev zlib1g-dev libz3-dev \
+            binutils xz-utils
+          {
+            /usr/lib/llvm-20/bin/llvm-config --version
+            /usr/lib/llvm-20/bin/llvm-config --link-static --system-libs all
+            /usr/lib/llvm-20/bin/clang --version
+            /usr/lib/llvm-20/bin/ld.lld --version
+            java -version
+            javac -version
+            uname -a
+            dpkg-query -W -f='${Package} ${Version}\n' \
+              clang-20 lld-20 llvm-20-dev libclang-20-dev liblld-20-dev
+            ls -lh /usr/lib/llvm-20/lib/libLLVMSupport.a
+          } 2>&1 | tee patched-environment.log
+
+      - name: Recompile only affected LLVM Support translation units
+        shell: bash
+        run: |
+          set -euxo pipefail
+          python -u probe-clang-jni/build_patched_support.py \
+            --llvm-bin /usr/lib/llvm-20/bin --out patched-support \
+            2>&1 | tee patched-support-build.log
+          test -f patched-support/libLLVMSupport.a
+          test -f patched-support/metadata.json
+
+      - name: Install pinned native Zig and verify toolchain
+        shell: bash
+        run: |
+          set -euxo pipefail
+          python probe-zig-clang/setup_matrix_tools.py \
+            --host linux-x64 --llvm-bin /usr/lib/llvm-20/bin \
+            --work matrix-tools --out matrix-tools.json
+
+      - name: Configure JNI bridge with static LLVM and patched Support archive
+        shell: bash
+        run: |
+          set -euxo pipefail
+          cmake -S probe-clang-jni -B build-jni-patched -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_C_COMPILER=/usr/lib/llvm-20/bin/clang \
+            -DCMAKE_CXX_COMPILER=/usr/lib/llvm-20/bin/clang++ \
+            -DLLVM_DIR=/usr/lib/llvm-20/lib/cmake/llvm \
+            -DClang_DIR=/usr/lib/llvm-20/lib/cmake/clang \
+            -DLLD_DIR=/usr/lib/llvm-20/lib/cmake/lld \
+            -DGDCC_JNI_STATIC_LLVM=ON \
+            -DGDCC_JNI_PATCHED_SUPPORT="$PWD/patched-support/libLLVMSupport.a" \
+            -DCMAKE_SHARED_LINKER_FLAGS="-fuse-ld=/usr/lib/llvm-20/bin/ld.lld" \
+            2>&1 | tee patched-cmake.log
+
+      - name: Build JNI shared library and check that no shared LLVM is loaded
+        shell: bash
+        run: |
+          set -euxo pipefail
+          cmake --build build-jni-patched --verbose --parallel 2 2>&1 | tee patched-jni-build.log
+          library=build-jni-patched/lib/libgdcc_jni_probe.so
+          test -f "$library"
+          {
+            file "$library"
+            ls -lh "$library"
+            sha256sum "$library"
+            ldd "$library"
+            readelf -d "$library"
+            /usr/lib/llvm-20/bin/llvm-nm --defined-only --demangle "$library" |
+              grep -E 'llvm::CrashRecoveryContext::(Enable|HandleExit)\(|llvm::sys::PrintStackTraceOnErrorSignal\(|llvm::sys::Process::PreventCoreFiles\('
+          } 2>&1 | tee patched-native-library.log
+          grep -E 'patched-support/libLLVMSupport\.a\((CrashRecoveryContext|Signals|Process)\.cpp\.o\)' build-jni-patched/jni-link.map | awk '!seen[$NF]++' | head -40 > patched-link-members.log || true
+          for member in CrashRecoveryContext Signals Process; do
+            grep -q "patched-support/libLLVMSupport.a($member.cpp.o)" build-jni-patched/jni-link.map
+          done
+          if ldd "$library" | grep -E 'libLLVM[^ ]*\.so|libclang[^ ]*\.so|liblld[^ ]*\.so|not found'; then
+            echo '::error::Unexpected shared LLVM/Clang/LLD library or unresolved dependency'
+            exit 1
+          fi
+          if readelf -d "$library" | grep -E 'NEEDED.*lib(LLVM|clang|lld)[^]]*\.so'; then
+            echo '::error::Static patched JNI probe must not depend on a second LLVM runtime'
+            exit 1
+          fi
+
+      - name: Verify JNI with JIT and strict signal cleanliness
+        shell: bash
+        run: |
+          set -euxo pipefail
+          ulimit -c 0
+          python -u probe-clang-jni/run_jni_probe.py \
+            --native-lib build-jni-patched/lib/libgdcc_jni_probe.so \
+            --tools matrix-tools.json --out jni-patched-results \
+            --require-signal-clean --jit --repeat 20 \
+            2>&1 | tee patched-jni-run.log
+
+      - name: Upload patched archive metadata, build logs, Java and signal evidence
+        if: always()
+        uses: actions/upload-artifact@v6
+        with:
+          name: clang-lld-jni-patched-linux-x64-evidence
+          path: |
+            patched-*.log
+            patched-support/metadata.json
+            patched-support/config-only/CMakeFiles/CMakeConfigureLog.yaml
+            matrix-tools.json
+            jni-patched-results/**/*.json
+            jni-patched-results/**/*.log
+            jni-patched-results/**/*.txt
+            jni-patched-results/**/protocol.tsv
+            **/hs_err_pid*.log
+            build-jni-patched/CMakeFiles/CMakeConfigureLog.yaml
+            build-jni-patched/CMakeCache.txt
+          if-no-files-found: warn

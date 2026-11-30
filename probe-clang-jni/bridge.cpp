@@ -24,11 +24,15 @@
 #include <cstring>
 #include <limits>
 #include <mutex>
+#include <sstream>
 #include <string>
 #include <thread>
 #include <vector>
 #ifndef _WIN32
 #include <signal.h>
+#else
+#include <windows.h>
+#include <stdlib.h>
 #endif
 
 LLD_HAS_DRIVER(elf)
@@ -117,11 +121,10 @@ int clangCompile(llvm::ArrayRef<const char *> argv, llvm::raw_ostream &log) {
 }
 
 std::string signalSnapshot() {
-    std::string result;
-    llvm::raw_string_ostream out(result);
+    std::ostringstream out;
 #ifndef _WIN32
-    // Check actual signal dispositions; do not modify or intentionally trigger them.
-    for (int sig : {SIGSEGV, SIGBUS, SIGILL, SIGFPE, SIGABRT, SIGTRAP, SIGPIPE, SIGINT, SIGTERM}) {
+    // Query every available signal disposition without changing it.
+    for (int sig = 1; sig < NSIG; ++sig) {
         struct sigaction sa{};
         if (sigaction(sig, nullptr, &sa) == 0) {
             out << sig << ":handler=" << static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(sa.sa_sigaction))
@@ -131,14 +134,24 @@ std::string signalSnapshot() {
         }
     }
 #else
-    out << "POSIX signal snapshot unavailable on Windows\n";
+    // Windows has no public enumeration/query API for arbitrary VEH/SEH
+    // handlers. These limited process/CRT settings are observables, not proof
+    // that the JVM's exception handlers have not changed.
+    out << "process_error_mode=" << GetErrorMode() << '\n';
+    out << "thread_error_mode=" << GetThreadErrorMode() << '\n';
+#ifdef _MSC_VER
+    out << "bridge_crt_abort_behavior=" << _set_abort_behavior(0, 0) << '\n';
+    out << "bridge_crt_error_mode=" << _set_error_mode(_REPORT_ERRMODE) << '\n';
 #endif
-    return result;
+#endif
+    return out.str();
 }
 
 Result runNative(int op, const std::vector<std::string> &args) {
-    if (poisoned) return {-100, false, "Native toolchain poisoned: restart the engine process"};
+    // A snapshot uses OS queries only, not the LLVM compiler/linker; allow
+    // it after an explicit fatal only in this disposable test harness.
     if (op == 4) return {0, true, signalSnapshot()};
+    if (poisoned) return {-100, false, "Native toolchain poisoned: restart the engine process"};
     if (op < 0 || op > 3) return {2, true, "Unknown probe operation"};
     Result result;
     auto argv = ptrs(args);
@@ -147,8 +160,9 @@ Result runNative(int op, const std::vector<std::string> &args) {
     std::thread worker([&] {
         FatalState fatal;
         llvm::raw_string_ostream diagnostics(result.diagnostics);
-        // STOCK LLVM CRC changes process signal handlers: TEST ONLY. The JVM
-        // running this probe is disposable, not the application's JVM.
+        // Stock CRC changes process signal handlers (test JVM only).
+        // With GDCC's patched LLVMSupport archive this same interface uses
+        // explicit exits only, no process-global signal hooks.
         llvm::CrashRecoveryContext::Enable();
         llvm::install_fatal_error_handler(fatalHandler, &fatal);
         {

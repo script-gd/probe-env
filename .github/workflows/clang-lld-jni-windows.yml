@@ -1,0 +1,204 @@
+name: GDCC Clang and LLD JNI - native Windows hosts
+
+on:
+  push:
+    branches:
+      - probe-clang-zig-cross
+    paths:
+      - '.github/workflows/clang-lld-jni-windows.yml'
+      - 'probe-clang-jni/CMakeLists.txt'
+      - 'probe-clang-jni/bridge.cpp'
+      - 'probe-clang-jni/Probe.java'
+      - 'probe-clang-jni/run_jni_probe.py'
+      - 'probe-clang-jni/setup_windows_llvm_dev.py'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: clang-lld-jni-windows-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  windows-jni:
+    name: JNI on ${{ matrix.host }} (MSVC ABI, JDK 25, LLVM 20.1.8)
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - host: windows-x64
+            runner: windows-2025
+            architecture: x64
+            msvc_arch: x64
+            jdk: temurin
+          - host: windows-arm64
+            runner: windows-11-arm
+            architecture: arm64
+            msvc_arch: arm64
+            jdk: zulu # Temurin JDK 25 does not consistently publish Windows ARM64
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.13'
+          architecture: ${{ matrix.architecture }}
+      - uses: actions/setup-java@v5
+        with:
+          java-version: '25'
+          distribution: ${{ matrix.jdk }}
+          architecture: ${{ matrix.architecture }}
+      - uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: ${{ matrix.msvc_arch }}
+
+      - name: Native official LLVM developer archive
+        run: |
+          python -u probe-clang-jni/setup_windows_llvm_dev.py --host '${{ matrix.host }}' 2>&1 | Tee-Object -FilePath windows-llvm-dev.log
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $root = (Resolve-Path llvm-dev).Path
+          "LLVM_DEV_ROOT=$root" >> $env:GITHUB_ENV
+          "$root\bin" >> $env:GITHUB_PATH
+          java -version 2>&1 | Tee-Object -FilePath jni-java-version.log
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      # The official Windows SDK archives have historically omitted their
+      # static libxml2 dependency (llvm-project#172890). Build the matching
+      # release-script version from its pinned public source commit.
+      - name: Checkout release-script libxml2 dependency
+        uses: actions/checkout@v5
+        with:
+          repository: GNOME/libxml2
+          ref: b48e77cf4f6fa0792c5f4b639707a2b0675e461b # v2.9.12
+          path: libxml2-src
+      - name: Build matching static libxml2 (/MT)
+        run: |
+          $flags = @(
+            '-DCMAKE_BUILD_TYPE=Release',
+            "-DCMAKE_INSTALL_PREFIX=$PWD/libxml2-dev",
+            "-DCMAKE_C_COMPILER=$env:LLVM_DEV_ROOT/bin/clang-cl.exe",
+            "-DCMAKE_LINKER=$env:LLVM_DEV_ROOT/bin/lld-link.exe",
+            "-DCMAKE_AR=$env:LLVM_DEV_ROOT/bin/llvm-lib.exe",
+            '-DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreaded',
+            '-DBUILD_SHARED_LIBS=OFF',
+            '-DLIBXML2_WITH_C14N=OFF',
+            '-DLIBXML2_WITH_CATALOG=OFF',
+            '-DLIBXML2_WITH_DEBUG=OFF',
+            '-DLIBXML2_WITH_DOCB=OFF',
+            '-DLIBXML2_WITH_FTP=OFF',
+            '-DLIBXML2_WITH_HTML=OFF',
+            '-DLIBXML2_WITH_HTTP=OFF',
+            '-DLIBXML2_WITH_ICONV=OFF',
+            '-DLIBXML2_WITH_ICU=OFF',
+            '-DLIBXML2_WITH_ISO8859X=OFF',
+            '-DLIBXML2_WITH_LEGACY=OFF',
+            '-DLIBXML2_WITH_LZMA=OFF',
+            '-DLIBXML2_WITH_MEM_DEBUG=OFF',
+            '-DLIBXML2_WITH_MODULES=OFF',
+            '-DLIBXML2_WITH_OUTPUT=ON',
+            '-DLIBXML2_WITH_PATTERN=OFF',
+            '-DLIBXML2_WITH_PROGRAMS=OFF',
+            '-DLIBXML2_WITH_PUSH=OFF',
+            '-DLIBXML2_WITH_PYTHON=OFF',
+            '-DLIBXML2_WITH_READER=OFF',
+            '-DLIBXML2_WITH_REGEXPS=OFF',
+            '-DLIBXML2_WITH_RUN_DEBUG=OFF',
+            '-DLIBXML2_WITH_SAX1=OFF',
+            '-DLIBXML2_WITH_SCHEMAS=OFF',
+            '-DLIBXML2_WITH_SCHEMATRON=OFF',
+            '-DLIBXML2_WITH_TESTS=OFF',
+            '-DLIBXML2_WITH_THREADS=ON',
+            '-DLIBXML2_WITH_THREAD_ALLOC=OFF',
+            '-DLIBXML2_WITH_TREE=ON',
+            '-DLIBXML2_WITH_VALID=OFF',
+            '-DLIBXML2_WITH_WRITER=OFF',
+            '-DLIBXML2_WITH_XINCLUDE=OFF',
+            '-DLIBXML2_WITH_XPATH=OFF',
+            '-DLIBXML2_WITH_XPTR=OFF',
+            '-DLIBXML2_WITH_ZLIB=OFF'
+          )
+          cmake -S libxml2-src -B libxml2-build -G Ninja @flags 2>&1 | Tee-Object -FilePath jni-libxml2-configure.log
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cmake --build libxml2-build --target install --parallel 2 2>&1 | Tee-Object -FilePath jni-libxml2-build.log
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $lib = Get-ChildItem libxml2-dev/lib -Filter 'libxml2s.lib' | Select-Object -First 1
+          if (!$lib) { throw 'Static libxml2s.lib not installed' }
+          "LIBXML2_STATIC=$($lib.FullName)" >> $env:GITHUB_ENV
+          "LIBXML2_HEADERS=$((Resolve-Path libxml2-dev/include/libxml2).Path)" >> $env:GITHUB_ENV
+          # The CMake exports may refer to the bare library name or the
+          # imported LibXml2::LibXml2 target. Make either form available.
+          Copy-Item $lib.FullName "$env:LLVM_DEV_ROOT/lib/libxml2s.lib"
+
+      - name: Install pinned native Zig and verify toolchain
+        run: |
+          python -u probe-zig-clang/setup_matrix_tools.py --host '${{ matrix.host }}' --llvm-bin "$env:LLVM_DEV_ROOT/bin" --work matrix-tools --out matrix-tools.json 2>&1 | Tee-Object -FilePath jni-matrix-tools.log
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Configure JNI bridge against static official LLVM libraries
+        run: |
+          $flags = @(
+            '-DCMAKE_BUILD_TYPE=Release',
+            '-DGDCC_JNI_STATIC_LLVM=ON',
+            '-DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreaded',
+            "-DCMAKE_C_COMPILER=$env:LLVM_DEV_ROOT/bin/clang-cl.exe",
+            "-DCMAKE_CXX_COMPILER=$env:LLVM_DEV_ROOT/bin/clang-cl.exe",
+            "-DCMAKE_LINKER=$env:LLVM_DEV_ROOT/bin/lld-link.exe",
+            "-DCMAKE_AR=$env:LLVM_DEV_ROOT/bin/llvm-lib.exe",
+            "-DLLVM_DIR=$env:LLVM_DEV_ROOT/lib/cmake/llvm",
+            "-DClang_DIR=$env:LLVM_DEV_ROOT/lib/cmake/clang",
+            "-DLLD_DIR=$env:LLVM_DEV_ROOT/lib/cmake/lld",
+            "-DLIBXML2_INCLUDE_DIR=$env:LIBXML2_HEADERS",
+            "-DLIBXML2_LIBRARY=$env:LIBXML2_STATIC",
+            "-DLIBXML2_LIBRARIES=$env:LIBXML2_STATIC"
+          )
+          cmake -S probe-clang-jni -B build-jni -G Ninja @flags 2>&1 | Tee-Object -FilePath jni-cmake.log
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Build and inspect native JNI DLL
+        run: |
+          cmake --build build-jni --verbose --parallel 2 2>&1 | Tee-Object -FilePath jni-build.log
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $dll = (Resolve-Path build-jni/lib/gdcc_jni_probe.dll).Path
+          Get-Item $dll | Format-List Name,Length | Out-File jni-native-library.log
+          & "$env:LLVM_DEV_ROOT/bin/llvm-readobj.exe" --file-headers --coff-imports --coff-exports $dll 2>&1 | Tee-Object -FilePath jni-native-library.log -Append
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: JVM-native Clang and LLD compilation, error recovery, six targets
+        run: |
+          python -u probe-clang-jni/run_jni_probe.py --native-lib build-jni/lib/gdcc_jni_probe.dll --tools matrix-tools.json --out jni-results 2>&1 | Tee-Object -FilePath jni-run.log
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Upload generated target libraries
+        if: always()
+        uses: actions/upload-artifact@v6
+        with:
+          name: windows-jni-generated-${{ matrix.host }}
+          path: |
+            jni-results/linux-*/*.so
+            jni-results/windows-*/*.dll
+            jni-results/macos-*/*.dylib
+          if-no-files-found: warn
+
+      - name: Upload per-host logs and results
+        if: always()
+        uses: actions/upload-artifact@v6
+        with:
+          name: windows-jni-evidence-${{ matrix.host }}
+          path: |
+            windows-llvm-dev.json
+            windows-llvm-dev.log
+            jni-*.log
+            matrix-tools.json
+            build-jni/CMakeCache.txt
+            build-jni/CMakeFiles/CMakeConfigureLog.yaml
+            jni-results/**/*.json
+            jni-results/**/*.log
+            jni-results/**/*.txt
+            jni-results/**/protocol.tsv
+            **/hs_err_pid*.log
+          if-no-files-found: warn

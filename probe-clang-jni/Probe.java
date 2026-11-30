@@ -5,6 +5,7 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.Base64;
 import java.util.List;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 /** Controlled JNI test harness, with no Java JSON-library dependencies. */
 public final class Probe {
@@ -77,6 +78,52 @@ public final class Probe {
         return failures;
     }
 
+    // Exercise ordinary Java JIT, allocations, exception handling and GC
+    // concurrently with native work. No native signal is deliberately raised.
+    private static final class Stress implements AutoCloseable {
+        private final AtomicBoolean stop = new AtomicBoolean();
+        private final Thread thread;
+        private volatile long iterations, nullChecks, gcRequests, checksum;
+
+        private static int read(int[] array) { return array[0]; }
+
+        Stress() {
+            thread = Thread.ofPlatform().daemon().name("java-stress").start(() -> {
+                long nextGc = System.nanoTime();
+                while (!stop.get()) {
+                    int[] array = new int[2048];
+                    array[0] = (int) iterations;
+                    checksum += read(array);
+                    try {
+                        read(null);
+                    } catch (NullPointerException expected) {
+                        ++nullChecks;
+                    }
+                    ++iterations;
+                    if (System.nanoTime() >= nextGc) {
+                        System.gc();
+                        ++gcRequests;
+                        nextGc = System.nanoTime() + 250_000_000L;
+                    }
+                }
+            });
+        }
+
+        @Override public void close() {
+            stop.set(true);
+            try { thread.join(); }
+            catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                throw new IllegalStateException(e);
+            }
+        }
+
+        String result() {
+            return "JAVA_STRESS\t" + iterations + "\t" + nullChecks
+                    + "\t" + gcRequests + "\t" + checksum;
+        }
+    }
+
     public static void main(String[] args) throws IOException {
         if (args.length != 3)
             throw new IllegalArgumentException("usage: Probe NATIVE_LIBRARY PLAN PROTOCOL");
@@ -84,7 +131,16 @@ public final class Probe {
         int failures;
         try (BufferedWriter protocol = Files.newBufferedWriter(Path.of(args[2]), StandardCharsets.UTF_8)) {
             System.load(library.toString());
-            failures = executePlan(Path.of(args[1]), protocol);
+            if (Boolean.getBoolean("gdcc.probe.stress")) {
+                Stress stress = new Stress();
+                try (stress) {
+                    failures = executePlan(Path.of(args[1]), protocol);
+                }
+                record(protocol, stress.result());
+                System.out.println(stress.result());
+            } else {
+                failures = executePlan(Path.of(args[1]), protocol);
+            }
         }
         if (failures != 0) System.exit(1);
     }
