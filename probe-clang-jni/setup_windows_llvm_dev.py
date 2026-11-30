@@ -9,6 +9,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 from pathlib import Path
 import shutil
 import subprocess
@@ -60,6 +61,54 @@ REQUIRED = (
     "bin/lld-link.exe",
     "bin/llvm-lib.exe",
 )
+
+
+def relocate_dia_sdk(root: Path, host: str) -> list[dict]:
+    """Relocate the official SDK's non-relocatable Visual Studio DIA path.
+
+    LLVM 20.1.8's x64 exports retain the release builder's VS2019 location.
+    Use only the active installed VS's real native-architecture library;
+    do not change any LLVM archives or fabricate a missing dependency.
+    """
+    pattern = re.compile(
+        r'(?i)[A-Z]:[/\\]+[^;"\r\n]*?[/\\]+DIA SDK[/\\]+lib'
+        r'[/\\]+(?:amd64|x64|arm64|aarch64|x86|win32)[/\\]+diaguids\.lib'
+    )
+    arch = host.split("-")[-1]
+    paths = ("amd64", "x64") if arch == "x64" else ("arm64", "aarch64")
+    expected_machine = "IMAGE_FILE_MACHINE_AMD64" if arch == "x64" else "IMAGE_FILE_MACHINE_ARM64"
+    replacements = []
+    sdk_root = Path(os.environ["VSINSTALLDIR"]) / "DIA SDK" / "lib" if os.environ.get("VSINSTALLDIR") else None
+    selected = None
+
+    def replace(match: re.Match, cmake: Path) -> str:
+        nonlocal selected
+        old = match.group()
+        if Path(old).is_file():
+            return old
+        if selected is None:
+            ensure(sdk_root is not None, f"MSVC environment required to relocate missing DIA SDK path {old}")
+            for part in paths:
+                candidate = sdk_root / part / "diaguids.lib"
+                if candidate.is_file():
+                    selected = candidate.resolve()
+                    break
+            ensure(selected is not None, f"Native {arch} diaguids.lib not found under {sdk_root}")
+            report = command([str(root / "bin" / "llvm-readobj.exe"), "--file-headers", str(selected)])
+            machines = set(re.findall(r"Machine:\s+(IMAGE_FILE_MACHINE_[A-Z0-9]+)", report))
+            ensure(expected_machine in machines and machines <= {expected_machine},
+                   f"DIA SDK archive machine mismatch: {selected}: {machines}")
+        new = selected.as_posix()
+        replacements.append({"cmake": str(cmake.relative_to(root)), "old": old, "new": new})
+        print(f"Relocating DIA dependency in {cmake.name}: {old} -> {new}", flush=True)
+        return new
+
+    for cmake in (root / "lib" / "cmake").rglob("*.cmake"):
+        original = cmake.read_text(encoding="utf-8")
+        updated = pattern.sub(lambda m: replace(m, cmake), original)
+        if original != updated:
+            cmake.write_text(updated, encoding="utf-8")
+    return replacements
 
 
 def validate(root: Path, host: str) -> dict:
@@ -155,6 +204,7 @@ def main() -> int:
         # resource pack extractions instead of retaining a redundant archive.
         archive.unlink()
     metadata = validate(root, args.host)
+    metadata["relocated_dia_sdk"] = relocate_dia_sdk(root, args.host)
     metadata.update({"asset": filename, "asset_sha256": digest, "asset_size": size})
     args.out.write_text(json.dumps(metadata, indent=2), encoding="utf-8")
     print(json.dumps(metadata, indent=2), flush=True)
