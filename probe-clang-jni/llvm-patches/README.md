@@ -233,3 +233,7 @@ ARM64 证据表明该设计不够稳健。因此后续修订将所有 embedded
 平台统一为直接跳转，彻底移除主动 RaiseException。Linux 已测试
 路径语义不变；修订的 Windows MSVC/ARM64 路径尚待真实构建和
 验证，不能借 stock 正常编译成功冒充 fatal 恢复已经通过。
+
+## Final cross-host validation
+
+See [FINAL-VALIDATION.md](FINAL-VALIDATION.md) for the actual final direct-jump patch tests on Linux x64, Windows x64/ARM64 and macOS x64/ARM64, including the resolved Windows ARM64 fatal issue and additional macOS 26 Zig limitation.
