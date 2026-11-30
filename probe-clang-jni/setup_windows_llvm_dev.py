@@ -96,7 +96,13 @@ def relocate_dia_sdk(root: Path, host: str) -> list[dict]:
             ensure(selected is not None, f"Native {arch} diaguids.lib not found under {sdk_root}")
             report = command([str(root / "bin" / "llvm-readobj.exe"), "--file-headers", str(selected)])
             machines = set(re.findall(r"Machine:\s+(IMAGE_FILE_MACHINE_[A-Z0-9]+)", report))
-            ensure(expected_machine in machines and machines <= {expected_machine},
+            # Visual Studio 2026's ARM64 DIA archive contains native ARM64
+            # and ARM64EC-compatible members. Require a native member and
+            # reject unrelated architectures, while allowing that hybrid.
+            allowed_machines = {expected_machine}
+            if arch == "arm64":
+                allowed_machines.add("IMAGE_FILE_MACHINE_ARM64EC")
+            ensure(expected_machine in machines and machines <= allowed_machines,
                    f"DIA SDK archive machine mismatch: {selected}: {machines}")
         new = selected.as_posix()
         replacements.append({"cmake": str(cmake.relative_to(root)), "old": old, "new": new})
