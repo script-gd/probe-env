@@ -86,3 +86,10 @@ a fresh output directory; results are recorded in
 ## Results
 
 See [RESULTS.md](RESULTS.md) for the observed CI results and limitations.
+
+## Patched LLVM and native Windows experiments
+
+See [llvm-patches/README.md](llvm-patches/README.md) for the source patch,
+Linux JIT/signal validation, Windows native JNI results, and the actual
+Windows ARM64 HotSpot synthetic-SEH collision that motivated the final
+explicit-only patch revision.
