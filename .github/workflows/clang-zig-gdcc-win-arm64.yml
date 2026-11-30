@@ -6,6 +6,7 @@ on:
       - probe-clang-zig-cross
     paths:
       - 'probes/clang_zig_prepare_win_arm64_fixture.py'
+      - 'probes/clang_zig_win_arm64_runtime.c'
       - '.github/workflows/clang-zig-gdcc-win-arm64.yml'
   workflow_dispatch:
 
@@ -57,7 +58,7 @@ jobs:
           echo "ZIG=$RUNNER_TEMP/zig-tools/zig-x86_64-linux-0.15.2/zig" >> "$GITHUB_ENV"
       - name: Stage a copy with the isolated Windows ARM64 assembly portability fix
         run: python3 probes/clang_zig_prepare_win_arm64_fixture.py --fixture fixture --out build/gdcc-win-arm64-fixture
-      - name: Compile staged GDCC fixture with independent Clang/LLD
+      - name: Compile staged GDCC fixture and the missing Windows ARM64 builtin
         shell: bash
         env:
           TARGET: ${{ matrix.target }}
@@ -75,6 +76,7 @@ jobs:
             --source build/gdcc-win-arm64-fixture/include/gdcc/minicoro.c
             --source build/gdcc-win-arm64-fixture/include/gdcc/gdcc_coroutine.c
             --source build/gdcc-win-arm64-fixture/include/gdcc/gdcc_hrx.c
+            --source probes/clang_zig_win_arm64_runtime.c
             --include build/gdcc-win-arm64-fixture
             --include build/gdcc-win-arm64-fixture/include/gdcc
             --include build/gdcc-win-arm64-fixture/include/godot
