@@ -230,6 +230,11 @@ def private_config_header(source: Path, out: Path, installed: Path,
         "-DCMAKE_BUILD_TYPE=Release", f"-DCMAKE_C_COMPILER={cl}",
         f"-DCMAKE_CXX_COMPILER={cl}",
         "-DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreaded",
+        # Official build_llvm_release.bat defines LIBXML_STATIC globally.
+        # FindLibXml2's subsequent xmlReadMemory symbol check otherwise
+        # declares __imp_xmlReadMemory and fails against the /MT static .lib.
+        "-DCMAKE_C_FLAGS=/DWIN32 /D_WINDOWS /DLIBXML_STATIC",
+        "-DCMAKE_CXX_FLAGS=/DWIN32 /D_WINDOWS /EHsc /DLIBXML_STATIC /Zc:preprocessor /Zc:__cplusplus",
         "-DLLVM_TARGETS_TO_BUILD=X86;AArch64", "-DLLVM_ENABLE_PROJECTS=",
         "-DLLVM_ENABLE_RUNTIMES=", "-DLLVM_INCLUDE_TESTS=OFF",
         "-DLLVM_INCLUDE_BENCHMARKS=OFF", "-DLLVM_INCLUDE_EXAMPLES=OFF",
