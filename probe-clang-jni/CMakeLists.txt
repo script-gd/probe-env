@@ -5,7 +5,7 @@ set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 option(GDCC_JNI_STATIC_LLVM "Link static Clang/LLD/LLVM component archives" OFF)
-set(GDCC_JNI_PATCHED_SUPPORT "" CACHE FILEPATH "Replacement libLLVMSupport.a from the embedded patch (Linux probe)")
+set(GDCC_JNI_PATCHED_SUPPORT "" CACHE FILEPATH "Replacement LLVMSupport static archive from the embedded patch")
 
 find_package(LLVM 20.1.8 EXACT REQUIRED CONFIG)
 find_package(JNI REQUIRED)
@@ -81,14 +81,61 @@ if(GDCC_JNI_STATIC_LLVM AND NOT WIN32)
     message(STATUS "Using patched LLVMSupport archive: ${GDCC_JNI_PATCHED_SUPPORT}")
   endif()
 
-  target_link_libraries(gdcc_jni_probe PRIVATE "-Wl,--start-group"
-    ${CLANG_ARCHIVES} ${LLD_ARCHIVES} ${LLVM_ARCHIVES} "-Wl,--end-group"
-    ${LLVM_SYSTEM_LIBS})
-  target_link_options(gdcc_jni_probe PRIVATE -fuse-ld=lld
-    "-Wl,-z,defs,--exclude-libs,ALL" "-Wl,-Map,${CMAKE_BINARY_DIR}/jni-link.map")
+  if(APPLE)
+    # Darwin linker automatically re-scans archives. GNU --start-group and
+    # --exclude-libs flags have no Darwin equivalents. Export only JNI entry.
+    set(SYSTEM_LIBS)
+    set(expect_framework FALSE)
+    foreach(item IN LISTS LLVM_SYSTEM_LIBS)
+      if(expect_framework)
+        find_library(framework_${item} NAMES "${item}" REQUIRED)
+        list(APPEND SYSTEM_LIBS "${framework_${item}}")
+        set(expect_framework FALSE)
+      elseif(item STREQUAL "-framework")
+        set(expect_framework TRUE)
+      else()
+        list(APPEND SYSTEM_LIBS "${item}")
+      endif()
+    endforeach()
+    if(expect_framework)
+      message(FATAL_ERROR "Incomplete framework flag from llvm-config")
+    endif()
+    target_link_directories(gdcc_jni_probe PRIVATE ${LLVM_LIBRARY_DIRS})
+    target_link_libraries(gdcc_jni_probe PRIVATE
+      ${CLANG_ARCHIVES} ${LLD_ARCHIVES} ${LLVM_ARCHIVES} ${SYSTEM_LIBS})
+    target_link_options(gdcc_jni_probe PRIVATE
+      "-Wl,-map,${CMAKE_BINARY_DIR}/jni-link.map"
+      "-Wl,-exported_symbol,_Java_Probe_invoke")
+    set_target_properties(gdcc_jni_probe PROPERTIES BUILD_RPATH "${LLVM_LIBRARY_DIRS}")
+  else()
+    target_link_libraries(gdcc_jni_probe PRIVATE "-Wl,--start-group"
+      ${CLANG_ARCHIVES} ${LLD_ARCHIVES} ${LLVM_ARCHIVES} "-Wl,--end-group"
+      ${LLVM_SYSTEM_LIBS})
+    target_link_options(gdcc_jni_probe PRIVATE -fuse-ld=lld
+      "-Wl,-z,defs,--exclude-libs,ALL" "-Wl,-Map,${CMAKE_BINARY_DIR}/jni-link.map")
+  endif()
 else()
   if(GDCC_JNI_PATCHED_SUPPORT)
-    message(FATAL_ERROR "GDCC_JNI_PATCHED_SUPPORT currently requires Linux static archive mode")
+    if(NOT WIN32 OR NOT GDCC_JNI_STATIC_LLVM)
+      message(FATAL_ERROR "A replacement LLVMSupport requires static component mode")
+    endif()
+    if(NOT EXISTS "${GDCC_JNI_PATCHED_SUPPORT}" OR NOT TARGET LLVMSupport)
+      message(FATAL_ERROR "Missing patched archive or imported LLVMSupport target")
+    endif()
+    get_target_property(support_type LLVMSupport TYPE)
+    if(NOT support_type STREQUAL "STATIC_LIBRARY")
+      message(FATAL_ERROR "LLVMSupport must be an imported static library")
+    endif()
+    # Preserve LLVMSupport's exported transitive system-library interface,
+    # replacing only the archive for every imported configuration.
+    get_target_property(configs LLVMSupport IMPORTED_CONFIGURATIONS)
+    set_target_properties(LLVMSupport PROPERTIES IMPORTED_LOCATION "${GDCC_JNI_PATCHED_SUPPORT}")
+    foreach(config IN LISTS configs)
+      string(TOUPPER "${config}" config_upper)
+      set_target_properties(LLVMSupport PROPERTIES
+        "IMPORTED_LOCATION_${config_upper}" "${GDCC_JNI_PATCHED_SUPPORT}")
+    endforeach()
+    message(STATUS "Using patched LLVMSupport archive: ${GDCC_JNI_PATCHED_SUPPORT}")
   endif()
   find_package(Clang REQUIRED CONFIG)
   find_package(LLD REQUIRED CONFIG)

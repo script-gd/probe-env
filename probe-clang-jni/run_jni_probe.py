@@ -329,11 +329,13 @@ def main() -> int:
         print("No reference builds available; negative and fatal cases will still run.",
               file=sys.stderr)
     # Controlled tiny translation unit, no system headers or runtime calls,
-    # used only to increase repeated JNI call coverage on patched Linux.
+    # used to increase repeated JNI call coverage. Select an explicit ELF
+    # target so the exact same compile/link operation works on all host OSes.
     repeated = []
     if args.repeat:
-        if args.repeat < 0 or args.repeat > 500 or host_os != "linux":
-            parser.error("--repeat is limited to 0..500 on Linux hosts")
+        if args.repeat < 0 or args.repeat > 500:
+            parser.error("--repeat is limited to 0..500")
+        repeat_target = f"{host_arch}-unknown-linux-gnu"
         source = out / "repeat.c"
         source.write_text("int gdcc_repeat(void) { return 42; }\n", encoding="utf-8")
         obj = out / "repeat.o"
@@ -341,8 +343,8 @@ def main() -> int:
         for i in range(args.repeat):
             repeated += [
                 Case(f"repeat-{i:03d}-compile", OP_CLANG, "ok",
-                     (tools["clang"], "--no-default-config", "-x", "c", "-O2", "-fPIC",
-                      "-c", str(source), "-o", str(obj))),
+                     (tools["clang"], "--no-default-config", "-target", repeat_target,
+                      "-x", "c", "-O2", "-fPIC", "-c", str(source), "-o", str(obj))),
                 Case(f"repeat-{i:03d}-link", OP_LLD, "ok",
                      ("ld.lld", "-shared", "--no-undefined", str(obj), "-o", str(so))),
             ]
