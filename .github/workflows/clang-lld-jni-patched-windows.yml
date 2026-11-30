@@ -166,7 +166,7 @@ jobs:
             '-DCMAKE_BUILD_TYPE=Release',
             '-DGDCC_JNI_STATIC_LLVM=ON',
             "-DGDCC_JNI_PATCHED_SUPPORT=$support",
-            "-DCMAKE_SHARED_LINKER_FLAGS=/MAP:$map /VERBOSE:LIB",
+            "-DCMAKE_SHARED_LINKER_FLAGS=/MAP:$map",
             '-DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreaded',
             # Match LLVM's own HandleLLVMOptions.cmake MSVC mode; the
             # traditional preprocessor mis-expands generated Option IDs.
@@ -188,7 +188,7 @@ jobs:
 
       - name: Build and inspect patched native JNI DLL
         run: |
-          cmake --build build-jni-patched --verbose --parallel 2 2>&1 | Tee-Object -FilePath patched-jni-build.log
+          cmake --build build-jni-patched --verbose --parallel 2 -- -d keeprsp 2>&1 | Tee-Object -FilePath patched-jni-build.log
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $dll = (Resolve-Path build-jni-patched/lib/gdcc_jni_probe.dll).Path
           Get-Item $dll | Format-List Name,Length | Out-File patched-native-library.log
@@ -202,16 +202,26 @@ jobs:
           if ($report -match '(?i)Name:\s+(?:lib)?(?:LLVM|clang|lld)[^\r\n]*\.dll\s*$') {
             throw 'Patched JNI library must not import a second LLVM/Clang/LLD runtime'
           }
-          # Confirm the linker consumed the new archive, not a stock copy with
-          # the same name. MSVC's map identifies archive members by basename;
-          # /VERBOSE:LIB reports the archive's actual path.
-          $supportSearch = Get-Content patched-jni-build.log | Select-String -Pattern '(?i)patched-support[\\/]LLVMSupport\.lib'
-          $supportSearch | Out-File patched-link-archive.log
-          if (!$supportSearch) { throw 'Native linker did not name the patched LLVMSupport.lib' }
-          if (Get-Content patched-jni-build.log | Select-String -Pattern '(?i)llvm-dev[\\/]lib[\\/]LLVMSupport\.lib') {
-            throw 'Native linker still named the stock LLVMSupport.lib'
+          # CMake's vs_link_dll wrapper suppresses /VERBOSE:LIB output on
+          # successful links. Ninja retains the actual @response-file inputs
+          # with -d keeprsp, so verify the full linked-archive path directly.
+          $rsp = 'build-jni-patched/CMakeFiles/gdcc_jni_probe.rsp'
+          if (Test-Path $rsp) {
+            $linkInputs = Get-Content -Raw $rsp
+            Copy-Item $rsp patched-link-response.rsp
+            "Source: retained Ninja link response file $rsp" | Out-File patched-link-archive.log
+          } else {
+            # A Ninja version may use an inline command instead. The target's
+            # actual LINK_LIBRARIES variable is the authoritative link graph.
+            $linkInputs = (Get-Content build-jni-patched/build.ninja | Select-String -Pattern '^\s+LINK_LIBRARIES\s*=' | ForEach-Object { $_.Line }) -join "`n"
+            if (!$linkInputs) { throw 'No JNI LINK_LIBRARIES evidence in build.ninja' }
+            'Source: Ninja LINK_LIBRARIES entries' | Out-File patched-link-archive.log
           }
-          $memberLines = Get-Content build-jni-patched/jni-link.map | Select-String -Pattern '(?i)LLVMSupport[^\r\n]*(?:CrashRecoveryContext|Signals|Process)(?:\.cpp)?\.obj'
+          $linkInputs | Out-File patched-link-archive.log -Append
+          if ($linkInputs -notmatch '(?i)patched-support[\\/]LLVMSupport\.lib') { throw 'Native linker inputs do not name the patched LLVMSupport.lib' }
+          if ($linkInputs -match '(?i)llvm-dev[\\/]lib[\\/]LLVMSupport\.lib') { throw 'Native linker inputs still include the stock LLVMSupport.lib' }
+          # MSVC map identifies all three linked archive members by basename.
+          $memberLines = @(Get-Content build-jni-patched/jni-link.map | Where-Object { $_ -match '(?i)LLVMSupport:[^\r\n]*(?:CrashRecoveryContext|Signals|Process)(?:\.cpp)?\.obj' })
           $memberLines | Out-File patched-link-members.log
           foreach ($member in @('CrashRecoveryContext', 'Signals', 'Process')) {
             if (-not ($memberLines -match "(?i)LLVMSupport[^\r\n]*$member(?:\.cpp)?\.obj")) {
@@ -245,6 +255,7 @@ jobs:
             windows-llvm-dev.log
             jni-*.log
             patched-*.log
+            patched-link-response.rsp
             patched-support/metadata.json
             patched-support/config-only/CMakeFiles/CMakeConfigureLog.yaml
             matrix-tools.json
