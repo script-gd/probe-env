@@ -82,3 +82,7 @@ python probe-clang-jni/run_jni_probe.py \
 For an AArch64 Linux host change `--host linux-arm64`. The run requires
 a fresh output directory; results are recorded in
 `jni-results/jni-probe-summary.json` and the per-case log directories.
+
+## Results
+
+See [RESULTS.md](RESULTS.md) for the observed CI results and limitations.

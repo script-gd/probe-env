@@ -109,6 +109,8 @@ HotSpot 提供 `libjsig` 信号链机制，能配合在 JVM 创建前启动/预�
 
 这意味着仅避免 CLI 的初始化逻辑还不够。普通编译、动态库链接、处理输出错误都必须检查是否改变了 JVM 已安装的 signal actions。
 
+作为局部优化，可以让 Clang 使用由宿主创建的 `raw_pwrite_stream`（`CompilerInstance::setOutputStream`，对象也可先写入内存），并在 ELF LLD 使用 `--no-mmap-output-file`。后者让 [FileOutputBuffer.cpp](https://github.com/llvm/llvm-project/blob/llvmorg-20.1.8/llvm/lib/Support/FileOutputBuffer.cpp) 选择内存 buffer，commit 时直接打开最终路径而非调用 `TempFile::create`。这有助于减少具体的临时文件信号注册路径，但 COFF/Mach-O writer 并不暴露同样的统一选项，且其他 LLVM 信号注册路径仍存在；不能代替库级嵌入模式。生产输出仍应由请求私有 staging 目录承接，成功后发布。
+
 CLI 使用的 [InitLLVM.cpp L40-L59](https://github.com/llvm/llvm-project/blob/llvmorg-20.1.8/llvm/lib/Support/InitLLVM.cpp#L40-L59) 还会安装 crash stack printer、pipe handler、全局内存分配失败处理等；嵌入 JNI 不使用它，而按需初始化明确的 LLVM target 等功能。
 
 ### 4.3 Windows：优先 MSVC/clang-cl 的 scoped SEH
