@@ -152,6 +152,10 @@ jobs:
             '-DCMAKE_BUILD_TYPE=Release',
             '-DGDCC_JNI_STATIC_LLVM=ON',
             '-DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreaded',
+            # Match LLVM's own HandleLLVMOptions.cmake MSVC mode; the
+            # traditional preprocessor mis-expands generated Option IDs.
+            # Preserve CMake's original Windows and EHsc defaults.
+            '-DCMAKE_CXX_FLAGS=/DWIN32 /D_WINDOWS /EHsc /Zc:preprocessor /Zc:__cplusplus /Zc:inline /bigobj',
             "-DCMAKE_C_COMPILER=$cl",
             "-DCMAKE_CXX_COMPILER=$cl",
             "-DCMAKE_LINKER=$link",
