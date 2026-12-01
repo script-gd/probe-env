@@ -1,0 +1,730 @@
+name: GDCC actual Os ThinLTO distribution JARs
+
+# Six native source builds (LLVM 20.1.8, X86 + AArch64) and one shared Zig
+# resource bundle. Package actual files, not disk-size/ZIP estimates.
+on:
+  push:
+    branches:
+      - probe-clang-jni-distribution-jars
+    paths:
+      - '.github/workflows/clang-lld-jni-distribution-jars.yml'
+      - 'probe-clang-jni/build_distribution_native.py'
+      - 'probe-clang-jni/distribution-native/**'
+      - 'probe-clang-jni/package_distribution_jars.py'
+      - 'probe-clang-jni/llvm-patches/**'
+      - 'probe-clang-jni/bridge.cpp'
+      - 'probe-clang-jni/Probe.java'
+      - 'probe-zig-clang/measure_resource_size.py'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: clang-lld-jni-distribution-jars-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+
+  linux:
+    name: Build JNI from source (${{ matrix.host }}, Os + ThinLTO)
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 355
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - host: linux-x64
+            runner: ubuntu-24.04
+            architecture: x64
+          - host: linux-arm64
+            runner: ubuntu-24.04-arm
+            architecture: arm64
+    env:
+      LLVM_BIN: /usr/lib/llvm-20/bin
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.13'
+          architecture: ${{ matrix.architecture }}
+      - uses: actions/setup-java@v5
+        with:
+          java-version: '25'
+          distribution: temurin
+          architecture: ${{ matrix.architecture }}
+
+      - name: Prepare disk and native LLVM 20 bootstrap compiler
+        shell: bash
+        run: |
+          set -euxo pipefail
+          if [[ "${RUNNER_ENVIRONMENT:-}" == github-hosted ]]; then
+            # Ephemeral hosted image only; never touch the system compiler,
+            # JDK, Python, package manager or hostedtoolcache.
+            sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup /usr/local/share/boost
+          fi
+          curl -fsSL --retry 3 https://apt.llvm.org/llvm-snapshot.gpg.key |
+            sudo gpg --dearmor --yes -o /usr/share/keyrings/apt-llvm.gpg
+          echo 'deb [signed-by=/usr/share/keyrings/apt-llvm.gpg] https://apt.llvm.org/noble/ llvm-toolchain-noble-20 main' |
+            sudo tee /etc/apt/sources.list.d/llvm-20.list
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends clang-20 lld-20 llvm-20 cmake ninja-build binutils xz-utils
+          sudo apt-get clean
+          echo "$LLVM_BIN" >> "$GITHUB_PATH"
+          "$LLVM_BIN/clang" --version
+          "$LLVM_BIN/ld.lld" --version
+          java -version
+          df -h "$GITHUB_WORKSPACE"
+          free -h
+
+      - name: Full source build and stage stripped native library
+        timeout-minutes: 330
+        shell: bash
+        env:
+          HOST: ${{ matrix.host }}
+        run: |
+          set -euxo pipefail
+          JOBS="$(python - <<'PY'
+          import os
+          from pathlib import Path
+          kib = int(next(x.split()[1] for x in Path("/proc/meminfo").read_text().splitlines() if x.startswith("MemTotal:")))
+          print(max(1, min(4, len(os.sched_getaffinity(0)), kib // (3 * 1024 * 1024))))
+          PY
+          )"
+          time python -u probe-clang-jni/build_distribution_native.py \
+            --host "$HOST" --llvm-bin "$LLVM_BIN" --work dist-build \
+            --stage "dist-native/$HOST" --jobs "$JOBS" \
+            2>&1 | tee distribution-build.log
+          test -s "dist-native/$HOST/libgdcc_jni_probe.so"
+          test -s "dist-native/$HOST/metadata.json"
+          df -h "$GITHUB_WORKSPACE"
+
+      - name: Install pinned reference tools for actual JNI validation
+        shell: bash
+        run: |
+          set -euxo pipefail
+          python probe-zig-clang/setup_matrix_tools.py \
+            --host "${{ matrix.host }}" --llvm-bin "$LLVM_BIN" \
+            --work matrix-tools --out matrix-tools.json
+
+      - name: Validate native JNI on all six GDCC targets and fatal recovery
+        shell: bash
+        run: |
+          set -euxo pipefail
+          ulimit -c 0
+          python -u probe-clang-jni/run_jni_probe.py \
+            --native-lib "dist-native/${{ matrix.host }}/libgdcc_jni_probe.so" \
+            --tools matrix-tools.json --out distribution-validation \
+            --require-signal-clean --jit --repeat 3 \
+            2>&1 | tee distribution-validation.log
+
+      # Default success() predicate: failed builds/validation are not packaged.
+      - name: Upload actual validated native payload
+        uses: actions/upload-artifact@v6
+        with:
+          name: gdcc-distribution-native-${{ matrix.host }}
+          path: dist-native/${{ matrix.host }}/
+          if-no-files-found: error
+          compression-level: 6
+
+      - name: Upload build and validation evidence
+        if: always()
+        uses: actions/upload-artifact@v6
+        with:
+          name: gdcc-distribution-evidence-${{ matrix.host }}
+          path: |
+            dist-native/${{ matrix.host }}/metadata.json
+            dist-build/metadata.json
+            dist-build/build/CMakeCache.txt
+            dist-build/build/CMakeFiles/CMakeConfigureLog.yaml
+            dist-build/build/compile_commands.json
+            bootstrap-*.log
+            windows-bootstrap.json
+            distribution-*.log
+            matrix-tools.json
+            distribution-validation/**/*.json
+            distribution-validation/**/*.log
+            distribution-validation/**/*.txt
+            distribution-validation/**/protocol.tsv
+            **/hs_err_pid*.log
+          if-no-files-found: warn
+
+  windows:
+    name: Build JNI from source (${{ matrix.host }}, Os + ThinLTO)
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 355
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - host: windows-x64
+            runner: windows-2025
+            architecture: x64
+            msvc_arch: x64
+            jdk: temurin
+          - host: windows-arm64
+            runner: windows-11-arm
+            architecture: arm64
+            msvc_arch: arm64
+            jdk: zulu
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.13'
+          architecture: ${{ matrix.architecture }}
+      - uses: actions/setup-java@v5
+        with:
+          java-version: '25'
+          distribution: ${{ matrix.jdk }}
+          architecture: ${{ matrix.architecture }}
+      - uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: ${{ matrix.msvc_arch }}
+
+      # Current VS STL needs Clang >=22. The bootstrap compiler/linker is
+      # LLVM 22.1.8; actual JNI source and reference tools are still 20.1.8.
+      - name: Install native LLVM bootstrap compiler and linker
+        run: |
+          python -u probe-clang-jni/distribution-native/setup_windows.py --host '${{ matrix.host }}' --work llvm-build-toolchain --out windows-bootstrap.json 2>&1 | Tee-Object -FilePath distribution-bootstrap.log
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Full source build and stage stripped native library
+        timeout-minutes: 330
+        env:
+          HOST: ${{ matrix.host }}
+        run: |
+          if (!$env:LLVM_BUILD_BIN) { throw 'Expected native bootstrap tool bin' }
+          # Bound memory consumption on standard hosted runners.
+          $ram = (Get-CimInstance Win32_ComputerSystem).TotalPhysicalMemory
+          $jobs = [Math]::Max(1, [Math]::Min(4, [Math]::Min([Environment]::ProcessorCount, [Math]::Floor($ram / 3GB))))
+          python -u probe-clang-jni/build_distribution_native.py --host "$env:HOST" --llvm-bin "$env:LLVM_BUILD_BIN" --work dist-build --stage "dist-native/$env:HOST" --jobs "$jobs" 2>&1 | Tee-Object -FilePath distribution-build.log
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if (!(Test-Path "dist-native/$env:HOST/gdcc_jni_probe.dll")) { throw 'Missing native DLL' }
+          if (!(Test-Path "dist-native/$env:HOST/metadata.json")) { throw 'Missing build metadata' }
+
+      - name: Install separate LLVM 20 reference and pinned Zig
+        run: |
+          python probe-zig-clang/setup_matrix_tools.py --host '${{ matrix.host }}' --work matrix-tools --out matrix-tools.json 2>&1 | Tee-Object -FilePath distribution-tools.log
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Validate native JNI on all six GDCC targets and fatal recovery
+        run: |
+          python -u probe-clang-jni/run_jni_probe.py --native-lib 'dist-native/${{ matrix.host }}/gdcc_jni_probe.dll' --tools matrix-tools.json --out distribution-validation --require-signal-clean --jit --repeat 3 2>&1 | Tee-Object -FilePath distribution-validation.log
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      # Default success() predicate: failed builds/validation are not packaged.
+      - name: Upload actual validated native payload
+        uses: actions/upload-artifact@v6
+        with:
+          name: gdcc-distribution-native-${{ matrix.host }}
+          path: dist-native/${{ matrix.host }}/
+          if-no-files-found: error
+          compression-level: 6
+
+      - name: Upload build and validation evidence
+        if: always()
+        uses: actions/upload-artifact@v6
+        with:
+          name: gdcc-distribution-evidence-${{ matrix.host }}
+          path: |
+            dist-native/${{ matrix.host }}/metadata.json
+            dist-build/metadata.json
+            dist-build/build/CMakeCache.txt
+            dist-build/build/CMakeFiles/CMakeConfigureLog.yaml
+            dist-build/build/compile_commands.json
+            bootstrap-*.log
+            windows-bootstrap.json
+            distribution-*.log
+            matrix-tools.json
+            distribution-validation/**/*.json
+            distribution-validation/**/*.log
+            distribution-validation/**/*.txt
+            distribution-validation/**/protocol.tsv
+            **/hs_err_pid*.log
+          if-no-files-found: warn
+
+  macos:
+    name: Build JNI from source (${{ matrix.host }}, Os + ThinLTO)
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 355
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - host: macos-x64
+            runner: macos-15-intel
+            architecture: x64
+          - host: macos-arm64
+            runner: macos-15
+            architecture: arm64
+    env:
+      MACOSX_DEPLOYMENT_TARGET: '11.0'
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-java@v5
+        with:
+          java-version: '25'
+          distribution: temurin
+          architecture: ${{ matrix.architecture }}
+
+      - name: Install native LLVM bootstrap tools on Darwin
+        uses: mamba-org/setup-micromamba@v3
+        with:
+          environment-name: gdcc-distribution-llvm20
+          create-args: >-
+            clang=20.1.8=default_*
+            clangxx=20.1.8=default_*
+            clangdev=20.1.8=default_*
+            llvmdev=20.1.8
+            llvm-tools=20.1.8
+            lld=20.1.8
+            cmake
+            ninja
+            python=3.13
+          init-shell: none
+          cache-environment: false
+
+      - name: Full source build and stage stripped native library
+        timeout-minutes: 330
+        shell: micromamba-shell {0}
+        run: |
+          set -euxo pipefail
+          bash probe-clang-jni/distribution-native/setup_macos.sh '${{ matrix.host }}' \
+            2>&1 | tee distribution-build.log
+          test -s "dist-native/${{ matrix.host }}/libgdcc_jni_probe.dylib"
+          test -s "dist-native/${{ matrix.host }}/metadata.json"
+
+      - name: Verify reference tools and install pinned Zig
+        shell: micromamba-shell {0}
+        run: |
+          set -euxo pipefail
+          python probe-zig-clang/setup_matrix_tools.py \
+            --host '${{ matrix.host }}' --llvm-bin "$CONDA_PREFIX/bin" \
+            --work matrix-tools --out matrix-tools.json
+
+      - name: Validate native JNI on all six GDCC targets and fatal recovery
+        shell: micromamba-shell {0}
+        run: |
+          set -euxo pipefail
+          ulimit -c 0
+          python -u probe-clang-jni/run_jni_probe.py \
+            --native-lib "dist-native/${{ matrix.host }}/libgdcc_jni_probe.dylib" \
+            --tools matrix-tools.json --out distribution-validation \
+            --require-signal-clean --jit --repeat 3 \
+            2>&1 | tee distribution-validation.log
+
+      # Default success() predicate: failed builds/validation are not packaged.
+      - name: Upload actual validated native payload
+        uses: actions/upload-artifact@v6
+        with:
+          name: gdcc-distribution-native-${{ matrix.host }}
+          path: dist-native/${{ matrix.host }}/
+          if-no-files-found: error
+          compression-level: 6
+
+      - name: Upload build and validation evidence
+        if: always()
+        uses: actions/upload-artifact@v6
+        with:
+          name: gdcc-distribution-evidence-${{ matrix.host }}
+          path: |
+            dist-native/${{ matrix.host }}/metadata.json
+            dist-build/metadata.json
+            dist-build/build/CMakeCache.txt
+            dist-build/build/CMakeFiles/CMakeConfigureLog.yaml
+            dist-build/build/compile_commands.json
+            bootstrap-*.log
+            windows-bootstrap.json
+            distribution-*.log
+            matrix-tools.json
+            distribution-validation/**/*.json
+            distribution-validation/**/*.log
+            distribution-validation/**/*.txt
+            distribution-validation/**/protocol.tsv
+            **/hs_err_pid*.log
+          if-no-files-found: warn
+
+  resources:
+    name: Generate exact content-deduplicated six-target resource payload
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.13'
+          architecture: x64
+      - name: Install reference tools
+        shell: bash
+        run: |
+          set -euxo pipefail
+          curl -fsSL --retry 3 https://apt.llvm.org/llvm-snapshot.gpg.key |
+            sudo gpg --dearmor --yes -o /usr/share/keyrings/apt-llvm.gpg
+          echo 'deb [signed-by=/usr/share/keyrings/apt-llvm.gpg] https://apt.llvm.org/noble/ llvm-toolchain-noble-20 main' |
+            sudo tee /etc/apt/sources.list.d/llvm-20.list
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends clang-20 lld-20 llvm-20
+          python probe-zig-clang/setup_matrix_tools.py --host linux-x64 \
+            --llvm-bin /usr/lib/llvm-20/bin --work matrix-tools --out matrix-tools.json
+      - name: Generate and retain actual shared archive
+        shell: bash
+        run: |
+          set -euxo pipefail
+          python -u probe-zig-clang/measure_resource_size.py --tools matrix-tools.json \
+            --out resource-audit --keep-bundles --skip-fixture-closure \
+            2>&1 | tee resource-audit.log
+          test -s resource-audit/bundles/resources-shared.zip
+          python - <<'PY'
+          import zipfile
+          from pathlib import Path
+          archive = Path("resource-audit/bundles/resources-shared.zip")
+          with zipfile.ZipFile(archive) as z:
+              assert z.testzip() is None
+              assert z.getinfo("manifest.json")
+          print("Shared resource archive bytes:", archive.stat().st_size)
+          PY
+
+      - name: Upload actual resource archive and manifest evidence
+        uses: actions/upload-artifact@v6
+        with:
+          name: gdcc-distribution-cross-resources
+          path: |
+            resource-audit/bundles/resources-shared.zip
+            resource-audit/resource-summary.json
+            resource-audit/resource-manifest.json
+          compression-level: 0
+          if-no-files-found: error
+
+      - name: Upload resource audit logs
+        if: always()
+        uses: actions/upload-artifact@v6
+        with:
+          name: gdcc-distribution-resource-evidence
+          path: |
+            resource-audit.log
+            resource-audit/resource-summary.json
+            resource-audit/resource-manifest.json
+            resource-audit/**/summary.json
+            matrix-tools.json
+          if-no-files-found: warn
+
+  package:
+    name: Package verified JNI payloads and shared resources into real JAR files
+    # Individual matrix hosts may fail. Still package validated hosts; the
+    # packager only emits the six-host all-in-one when all six are present.
+    if: always() && needs.resources.result == 'success'
+    needs: [linux, windows, macos, resources]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.13'
+          architecture: x64
+      - uses: actions/setup-java@v5
+        with:
+          java-version: '25'
+          distribution: temurin
+          architecture: x64
+
+      - name: Download validated native payloads
+        uses: actions/download-artifact@v5
+        continue-on-error: true
+        with:
+          pattern: gdcc-distribution-native-*
+          path: incoming-native
+          merge-multiple: false
+
+      - name: Download exact common resource payload
+        uses: actions/download-artifact@v5
+        with:
+          name: gdcc-distribution-cross-resources
+          path: incoming-resources
+
+      - name: Build actual single-host and all-in-one JAR files
+        shell: bash
+        run: |
+          set -euxo pipefail
+          python - <<'PY'
+          from pathlib import Path
+          import shutil
+
+          hosts = ("linux-x64", "linux-arm64", "windows-x64", "windows-arm64", "macos-x64", "macos-arm64")
+          native = Path("dist-native")
+          native.mkdir()
+          for host in hosts:
+              p = Path("incoming-native") / ("gdcc-distribution-native-" + host)
+              if not p.is_dir():
+                  print("Missing validated host:", host)
+                  continue
+              shutil.copytree(p, native / host)
+              print("Staged validated host:", host)
+          resource = list(Path("incoming-resources").rglob("resources-shared.zip"))
+          if len(resource) != 1:
+              raise RuntimeError(f"Expected exactly one shared resource archive, got {resource}")
+          Path("resource-zip-path.txt").write_text(str(resource[0]) + "\n", encoding="utf-8")
+          PY
+          python -u probe-clang-jni/package_distribution_jars.py \
+            --native-root dist-native --resource-zip "$(cat resource-zip-path.txt)" \
+            --license probe-clang-jni/distribution-native/licenses --out dist-jars --allow-partial \
+            2>&1 | tee distribution-jars.log
+          cat dist-jars/summary.json
+
+      - name: Smoke-test Linux x64 JAR loaders and bundled resource linkage
+        shell: bash
+        run: |
+          set -euxo pipefail
+          # The package benchmark includes its Java loader. Exercise actual
+          # extraction, JNI invocation, Clang C compile and LLD link solely
+          # from the JAR; neither the Zig nor bootstrap compiler is installed
+          # in this aggregation job.
+          for variant in linux-x64 all; do
+            jar="dist-jars/gdcc-clang-os-thinlto-$variant.jar"
+            if [[ -f "$jar" ]]; then
+              java --enable-native-access=ALL-UNNAMED -jar "$jar" smoke \
+                2>&1 | tee "distribution-jar-smoke-$variant.log"
+              grep -q JAR_SMOKE_OK "distribution-jar-smoke-$variant.log"
+            fi
+          done
+
+      - name: Publish exact JAR file sizes and SHA256
+        if: always()
+        shell: bash
+        run: |
+          python - <<'PY'
+          import hashlib, os
+          from pathlib import Path
+          jars = sorted(Path("dist-jars").glob("*.jar"))
+          lines = ["## Actual distribution files (not estimates)", "",
+                   "| File | Exact bytes | MiB (2^20) | SHA-256 |",
+                   "|---|---:|---:|---|"]
+          for jar in jars:
+              with jar.open("rb") as f:
+                  digest = hashlib.file_digest(f, "sha256").hexdigest()
+              size = jar.stat().st_size
+              lines.append(f"| {jar.name} | {size:,} | {size / 2**20:.6f} | {digest} |")
+          if not jars:
+              lines.append("| No verified JAR generated | | | |")
+          all_jar = Path("dist-jars/gdcc-clang-os-thinlto-all.jar")
+          lines += ["", "Six-host all-in-one JAR: " + ("generated" if all_jar.is_file() else "NOT generated: at least one host missing or packaging failed.")]
+          result = "\n".join(lines)
+          print(result)
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as stream:
+              stream.write(result + "\n")
+          PY
+
+      - name: Upload exact byte measurements and package evidence
+        if: always()
+        uses: actions/upload-artifact@v6
+        with:
+          name: gdcc-distribution-jar-size-report
+          path: |
+            dist-jars/summary.json
+            dist-jars/SHA256SUMS
+            distribution-jars.log
+            distribution-jar-smoke*.log
+            dist-native/*/metadata.json
+            incoming-resources/**/resource-summary.json
+          if-no-files-found: warn
+
+      # Upload each independently, so downloading the fat jar doesn't require
+      # downloading the other six archives. No redundant ZIP recompression.
+      - name: Upload all-in-one JAR
+        if: always() && hashFiles('dist-jars/gdcc-clang-os-thinlto-all.jar') != ''
+        uses: actions/upload-artifact@v6
+        with:
+          name: gdcc-clang-os-thinlto-all-jar
+          path: dist-jars/gdcc-clang-os-thinlto-all.jar
+          if-no-files-found: error
+          compression-level: 0
+      - name: Upload Linux x64 JAR
+        if: always() && hashFiles('dist-jars/gdcc-clang-os-thinlto-linux-x64.jar') != ''
+        uses: actions/upload-artifact@v6
+        with:
+          name: gdcc-clang-os-thinlto-linux-x64-jar
+          path: dist-jars/gdcc-clang-os-thinlto-linux-x64.jar
+          if-no-files-found: error
+          compression-level: 0
+      - name: Upload Linux ARM64 JAR
+        if: always() && hashFiles('dist-jars/gdcc-clang-os-thinlto-linux-arm64.jar') != ''
+        uses: actions/upload-artifact@v6
+        with:
+          name: gdcc-clang-os-thinlto-linux-arm64-jar
+          path: dist-jars/gdcc-clang-os-thinlto-linux-arm64.jar
+          if-no-files-found: error
+          compression-level: 0
+      - name: Upload Windows x64 JAR
+        if: always() && hashFiles('dist-jars/gdcc-clang-os-thinlto-windows-x64.jar') != ''
+        uses: actions/upload-artifact@v6
+        with:
+          name: gdcc-clang-os-thinlto-windows-x64-jar
+          path: dist-jars/gdcc-clang-os-thinlto-windows-x64.jar
+          if-no-files-found: error
+          compression-level: 0
+      - name: Upload Windows ARM64 JAR
+        if: always() && hashFiles('dist-jars/gdcc-clang-os-thinlto-windows-arm64.jar') != ''
+        uses: actions/upload-artifact@v6
+        with:
+          name: gdcc-clang-os-thinlto-windows-arm64-jar
+          path: dist-jars/gdcc-clang-os-thinlto-windows-arm64.jar
+          if-no-files-found: error
+          compression-level: 0
+      - name: Upload macOS x64 JAR
+        if: always() && hashFiles('dist-jars/gdcc-clang-os-thinlto-macos-x64.jar') != ''
+        uses: actions/upload-artifact@v6
+        with:
+          name: gdcc-clang-os-thinlto-macos-x64-jar
+          path: dist-jars/gdcc-clang-os-thinlto-macos-x64.jar
+          if-no-files-found: error
+          compression-level: 0
+      - name: Upload macOS ARM64 JAR
+        if: always() && hashFiles('dist-jars/gdcc-clang-os-thinlto-macos-arm64.jar') != ''
+        uses: actions/upload-artifact@v6
+        with:
+          name: gdcc-clang-os-thinlto-macos-arm64-jar
+          path: dist-jars/gdcc-clang-os-thinlto-macos-arm64.jar
+          if-no-files-found: error
+          compression-level: 0
+
+  package-linux-early:
+    name: Package Linux JAR files while other native hosts build
+    # Early exact single-host measurements avoid waiting for non-Linux builds.
+    if: always() && needs.resources.result == 'success'
+    needs: [linux, resources]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.13'
+          architecture: x64
+      - uses: actions/setup-java@v5
+        with:
+          java-version: '25'
+          distribution: temurin
+          architecture: x64
+
+      - name: Download validated native payloads
+        uses: actions/download-artifact@v5
+        continue-on-error: true
+        with:
+          pattern: gdcc-distribution-native-linux-*
+          path: incoming-native
+          merge-multiple: false
+
+      - name: Download exact common resource payload
+        uses: actions/download-artifact@v5
+        with:
+          name: gdcc-distribution-cross-resources
+          path: incoming-resources
+
+      - name: Build actual single-host and all-in-one JAR files
+        shell: bash
+        run: |
+          set -euxo pipefail
+          python - <<'PY'
+          from pathlib import Path
+          import shutil
+
+          hosts = ("linux-x64", "linux-arm64", "windows-x64", "windows-arm64", "macos-x64", "macos-arm64")
+          native = Path("dist-native")
+          native.mkdir()
+          for host in hosts:
+              p = Path("incoming-native") / ("gdcc-distribution-native-" + host)
+              if not p.is_dir():
+                  print("Missing validated host:", host)
+                  continue
+              shutil.copytree(p, native / host)
+              print("Staged validated host:", host)
+          resource = list(Path("incoming-resources").rglob("resources-shared.zip"))
+          if len(resource) != 1:
+              raise RuntimeError(f"Expected exactly one shared resource archive, got {resource}")
+          Path("resource-zip-path.txt").write_text(str(resource[0]) + "\n", encoding="utf-8")
+          PY
+          python -u probe-clang-jni/package_distribution_jars.py \
+            --native-root dist-native --resource-zip "$(cat resource-zip-path.txt)" \
+            --license probe-clang-jni/distribution-native/licenses --out dist-jars --allow-partial \
+            2>&1 | tee distribution-jars.log
+          cat dist-jars/summary.json
+
+      - name: Smoke-test Linux x64 JAR loaders and bundled resource linkage
+        shell: bash
+        run: |
+          set -euxo pipefail
+          # The package benchmark includes its Java loader. Exercise actual
+          # extraction, JNI invocation, Clang C compile and LLD link solely
+          # from the JAR; neither the Zig nor bootstrap compiler is installed
+          # in this aggregation job.
+          for variant in linux-x64 all; do
+            jar="dist-jars/gdcc-clang-os-thinlto-$variant.jar"
+            if [[ -f "$jar" ]]; then
+              java --enable-native-access=ALL-UNNAMED -jar "$jar" smoke \
+                2>&1 | tee "distribution-jar-smoke-$variant.log"
+              grep -q JAR_SMOKE_OK "distribution-jar-smoke-$variant.log"
+            fi
+          done
+
+      - name: Publish exact JAR file sizes and SHA256
+        if: always()
+        shell: bash
+        run: |
+          python - <<'PY'
+          import hashlib, os
+          from pathlib import Path
+          jars = sorted(Path("dist-jars").glob("*.jar"))
+          lines = ["## Actual distribution files (not estimates)", "",
+                   "| File | Exact bytes | MiB (2^20) | SHA-256 |",
+                   "|---|---:|---:|---|"]
+          for jar in jars:
+              with jar.open("rb") as f:
+                  digest = hashlib.file_digest(f, "sha256").hexdigest()
+              size = jar.stat().st_size
+              lines.append(f"| {jar.name} | {size:,} | {size / 2**20:.6f} | {digest} |")
+          if not jars:
+              lines.append("| No verified JAR generated | | | |")
+          all_jar = Path("dist-jars/gdcc-clang-os-thinlto-all.jar")
+          lines += ["", "Six-host all-in-one JAR: " + ("generated" if all_jar.is_file() else "NOT generated: at least one host missing or packaging failed.")]
+          result = "\n".join(lines)
+          print(result)
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as stream:
+              stream.write(result + "\n")
+          PY
+
+      - name: Upload exact byte measurements and package evidence
+        if: always()
+        uses: actions/upload-artifact@v6
+        with:
+          name: gdcc-distribution-linux-early-jar-size-report
+          path: |
+            dist-jars/summary.json
+            dist-jars/SHA256SUMS
+            distribution-jars.log
+            distribution-jar-smoke*.log
+            dist-native/*/metadata.json
+            incoming-resources/**/resource-summary.json
+          if-no-files-found: warn
+
+      # Upload each independently, so downloading the fat jar doesn't require
+      # downloading the other six archives. No redundant ZIP recompression.
+      - name: Upload Linux x64 JAR
+        if: always() && hashFiles('dist-jars/gdcc-clang-os-thinlto-linux-x64.jar') != ''
+        uses: actions/upload-artifact@v6
+        with:
+          name: gdcc-clang-os-thinlto-linux-x64-early-jar
+          path: dist-jars/gdcc-clang-os-thinlto-linux-x64.jar
+          if-no-files-found: error
+          compression-level: 0
+      - name: Upload Linux ARM64 JAR
+        if: always() && hashFiles('dist-jars/gdcc-clang-os-thinlto-linux-arm64.jar') != ''
+        uses: actions/upload-artifact@v6
+        with:
+          name: gdcc-clang-os-thinlto-linux-arm64-early-jar
+          path: dist-jars/gdcc-clang-os-thinlto-linux-arm64.jar
+          if-no-files-found: error
+          compression-level: 0
