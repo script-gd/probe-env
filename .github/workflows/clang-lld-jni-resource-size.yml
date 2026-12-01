@@ -1,0 +1,88 @@
+name: GDCC cross-target resource size audit
+
+# Measure only resource files from the already verified Zig 0.15.2 extraction
+# pipeline and matching Clang 20.1.8 resource headers. No LLVM source build.
+on:
+  push:
+    branches:
+      - probe-clang-jni-size-matrix
+    paths:
+      - '.github/workflows/clang-lld-jni-resource-size.yml'
+      - 'probe-zig-clang/measure_resource_size.py'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: clang-lld-jni-resource-size-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  resource-size:
+    name: Six target resource packs and Clang builtin headers
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.13'
+          architecture: x64
+      - name: Install same-version reference compiler tools
+        shell: bash
+        run: |
+          set -euxo pipefail
+          curl -fsSL --retry 3 https://apt.llvm.org/llvm-snapshot.gpg.key |
+            sudo gpg --dearmor --yes -o /usr/share/keyrings/apt-llvm.gpg
+          echo 'deb [signed-by=/usr/share/keyrings/apt-llvm.gpg] https://apt.llvm.org/noble/ llvm-toolchain-noble-20 main' |
+            sudo tee /etc/apt/sources.list.d/llvm-20.list
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends clang-20 lld-20 llvm-20
+          /usr/lib/llvm-20/bin/clang --version
+          /usr/lib/llvm-20/bin/ld.lld --version
+
+      - name: Install pinned Zig 0.15.2 and inspect the reference toolchain
+        shell: bash
+        run: |
+          set -euxo pipefail
+          python probe-zig-clang/setup_matrix_tools.py \
+            --host linux-x64 --llvm-bin /usr/lib/llvm-20/bin \
+            --work matrix-tools --out matrix-tools.json
+
+      - name: Regenerate the real GDCC resource packs, measure and compress
+        shell: bash
+        run: |
+          set -euxo pipefail
+          python -u probe-zig-clang/measure_resource_size.py \
+            --tools matrix-tools.json --out resource-audit \
+            2>&1 | tee resource-audit.log
+
+      - name: Add actual measurements to the workflow summary
+        shell: bash
+        run: |
+          set -euxo pipefail
+          {
+            echo '## Resource size evidence (actual generated file bytes)'
+            echo
+            echo 'Clang/LLVM native compiler library, Java code, and native host shared dependencies not included.'
+            echo
+            echo '```json'
+            cat resource-audit/resource-summary.json
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload measurements and resource manifest
+        if: always()
+        uses: actions/upload-artifact@v6
+        with:
+          name: gdcc-resource-size-audit
+          path: |
+            resource-audit.log
+            resource-audit/resource-summary.json
+            resource-audit/resource-manifest.json
+            resource-audit/**/summary.json
+            resource-audit/**/cli-reference.log
+            resource-audit/**/zig-includes.log
+            matrix-tools.json
+          if-no-files-found: warn
