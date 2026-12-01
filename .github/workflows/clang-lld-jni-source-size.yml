@@ -1,0 +1,316 @@
+name: GDCC full-source JNI optimization size matrix
+
+# Source-level factorial comparison, not the earlier stock-SDK link ablation.
+# Keep CPU backend list, Support patches, toolchain, JVM, target resources and
+# final stripping policy fixed across six independent native Linux x64 jobs.
+on:
+  push:
+    branches:
+      - probe-clang-jni-size-matrix
+    paths:
+      - '.github/workflows/clang-lld-jni-source-size.yml'
+      - 'probe-clang-jni/build_size_matrix.py'
+      - 'probe-clang-jni/source-size/**'
+      - 'probe-clang-jni/measure_source_size.py'
+      - 'probe-clang-jni/audit_native_size.py'
+      - 'probe-clang-jni/audit_link_map.py'
+      - 'probe-clang-jni/llvm-patches/**'
+      - 'probe-clang-jni/bridge.cpp'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: clang-lld-jni-source-size-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-source-size:
+    name: Linux x64 / ${{ matrix.opt }} / LTO ${{ matrix.lto }}
+    runs-on: ubuntu-24.04
+    # GitHub-hosted runner hard limit is 6h. Leave time for evidence upload.
+    timeout-minutes: 355
+    strategy:
+      fail-fast: false
+      max-parallel: 6
+      matrix:
+        opt: [O3, Os, Oz]
+        lto: [none, thin]
+    env:
+      LLVM_BIN: /usr/lib/llvm-20/bin
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.13'
+          architecture: x64
+      - uses: actions/setup-java@v5
+        with:
+          java-version: '25'
+          distribution: temurin
+          architecture: x64
+
+      - name: Prepare ephemeral build storage
+        shell: bash
+        run: |
+          set -euxo pipefail
+          {
+            echo 'Before cleanup:'
+            df -h "$GITHUB_WORKSPACE"
+            # Only discard unrelated, preinstalled SDKs on the single-use
+            # GitHub-hosted image. Keep the system compiler, JDK, Python,
+            # CMake/Ninja and /opt/hostedtoolcache intact.
+            if [[ "${RUNNER_ENVIRONMENT:-}" == github-hosted ]]; then
+              sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup /usr/local/share/boost
+            fi
+            echo 'After cleanup:'
+            df -h "$GITHUB_WORKSPACE"
+            free -h
+            nproc
+          } 2>&1 | tee source-environment-storage.log
+
+      - name: Install same-version host compiler and source-build dependencies
+        shell: bash
+        run: |
+          set -euxo pipefail
+          curl -fsSL --retry 3 https://apt.llvm.org/llvm-snapshot.gpg.key |
+            sudo gpg --dearmor --yes -o /usr/share/keyrings/apt-llvm.gpg
+          echo 'deb [signed-by=/usr/share/keyrings/apt-llvm.gpg] https://apt.llvm.org/noble/ llvm-toolchain-noble-20 main' |
+            sudo tee /etc/apt/sources.list.d/llvm-20.list
+          sudo apt-get update
+          # Only install host tools. All LLVM/Clang/LLD component archives
+          # linked into JNI must be built from the exact patched source tree.
+          sudo apt-get install -y --no-install-recommends \
+            clang-20 lld-20 llvm-20 cmake ninja-build binutils xz-utils \
+            libffi-dev libedit-dev zlib1g-dev libzstd-dev libxml2-dev libz3-dev
+          sudo apt-get clean
+          echo "$LLVM_BIN" >> "$GITHUB_PATH"
+          {
+            "$LLVM_BIN/clang" --version
+            "$LLVM_BIN/ld.lld" --version
+            "$LLVM_BIN/llvm-ar" --version
+            "$LLVM_BIN/llvm-strip" --version
+            cmake --version
+            ninja --version
+            java -version
+            javac -version
+            dpkg-query -W -f='${Package} ${Version}\n' clang-20 lld-20 llvm-20
+            uname -a
+            df -h "$GITHUB_WORKSPACE"
+            free -h
+          } 2>&1 | tee source-environment-tools.log
+          test "$("$LLVM_BIN/clang" --version | sed -n '1s/.*clang version \([0-9.]*\).*/\1/p')" = 20.1.8
+          "$LLVM_BIN/ld.lld" --version | grep -E '^.*LLD 20\.1\.8\b'
+
+      - name: Build patched LLVM/Clang/LLD and JNI from source
+        timeout-minutes: 330
+        shell: bash
+        env:
+          BUILD_OPT: ${{ matrix.opt }}
+          BUILD_LTO: ${{ matrix.lto }}
+        run: |
+          set -euxo pipefail
+          # Conservative concurrency for heavy LLVM C++ compilation on shared
+          # standard-size runners. The build script also limits linker jobs.
+          JOBS="$(python - <<'PY'
+          import os
+          from pathlib import Path
+          kib = int(next(x.split()[1] for x in Path("/proc/meminfo").read_text().splitlines() if x.startswith("MemTotal:")))
+          cpus = len(os.sched_getaffinity(0))
+          print(max(1, min(4, cpus, kib // (3 * 1024 * 1024))))
+          PY
+          )"
+          echo "Building $BUILD_OPT / $BUILD_LTO with $JOBS compile jobs"
+          time python -u probe-clang-jni/build_size_matrix.py \
+            --opt "$BUILD_OPT" --lto "$BUILD_LTO" \
+            --llvm-bin "$LLVM_BIN" --work source-build --jobs "$JOBS" \
+            2>&1 | tee source-build.log
+          test -s source-build/build/lib/libgdcc_jni_probe.so
+          test -s source-build/build/jni-link.map
+          test -s source-build/metadata.json
+          df -h "$GITHUB_WORKSPACE"
+
+      - name: Audit real native binary, strip, ZIP size and section contributions
+        shell: bash
+        env:
+          BUILD_OPT: ${{ matrix.opt }}
+          BUILD_LTO: ${{ matrix.lto }}
+        run: |
+          set -euxo pipefail
+          python -u probe-clang-jni/measure_source_size.py \
+            --native-lib source-build/build/lib/libgdcc_jni_probe.so \
+            --out source-size --llvm-bin "$LLVM_BIN" \
+            --opt "$BUILD_OPT" --lto "$BUILD_LTO" \
+            --build-dir source-build/build \
+            2>&1 | tee source-size.log
+          test -s source-size/size-summary.json
+          test -s source-size/compact/libgdcc_jni_probe.so
+          {
+            file source-size/compact/libgdcc_jni_probe.so
+            sha256sum source-size/compact/libgdcc_jni_probe.so
+            ldd source-size/compact/libgdcc_jni_probe.so
+            readelf -d source-size/compact/libgdcc_jni_probe.so
+            "$LLVM_BIN/llvm-nm" -D --defined-only source-size/compact/libgdcc_jni_probe.so
+          } 2>&1 | tee source-native-library.log
+          if grep -E 'lib(LLVM|clang|lld)[^[:space:]]*\.so|not found' source-native-library.log; then
+            echo '::error::Static JNI probe must not depend on a second LLVM runtime'
+            exit 1
+          fi
+
+      - name: Install pinned native Zig and GDCC reference toolchain
+        shell: bash
+        run: |
+          set -euxo pipefail
+          python probe-zig-clang/setup_matrix_tools.py \
+            --host linux-x64 --llvm-bin "$LLVM_BIN" \
+            --work matrix-tools --out matrix-tools.json
+
+      - name: Revalidate stripped binary for all six target GDCC fixtures
+        shell: bash
+        run: |
+          set -euxo pipefail
+          ulimit -c 0
+          # --target omitted: exercise all six target OS/architecture pairs,
+          # run the native Linux x64 result in Godot, and validate each fatal
+          # recovery and normal JVM signal/error-mode snapshot.
+          python -u probe-clang-jni/run_jni_probe.py \
+            --native-lib source-size/compact/libgdcc_jni_probe.so \
+            --tools matrix-tools.json --out source-validation \
+            --require-signal-clean --jit --repeat 3 \
+            2>&1 | tee source-validation.log
+
+      - name: Upload build configuration, binary metrics and GDCC validation evidence
+        if: always()
+        uses: actions/upload-artifact@v6
+        with:
+          name: clang-lld-jni-source-size-linux-x64-${{ matrix.opt }}-${{ matrix.lto }}
+          path: |
+            source-*.log
+            source-build/metadata.json
+            source-build/compile-flags.json
+            source-build/jni-link-command.txt
+            source-build/object-formats.json
+            source-build/build/CMakeCache.txt
+            source-build/build/CMakeFiles/CMakeConfigureLog.yaml
+            source-build/build/compile_commands.json
+            source-size/**/*.json
+            source-size/**/*.log
+            source-size/**/*.txt
+            source-size/**/*.csv
+            source-size/**/*.tsv
+            source-size/**/*.gz
+            matrix-tools.json
+            source-validation/**/*.json
+            source-validation/**/*.log
+            source-validation/**/*.txt
+            source-validation/**/protocol.tsv
+            **/hs_err_pid*.log
+          if-no-files-found: warn
+
+  comparison:
+    name: Compare all six source builds
+    needs: build-source-size
+    if: always()
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Download six build-evidence artifacts
+        uses: actions/download-artifact@v4
+        continue-on-error: true
+        with:
+          pattern: clang-lld-jni-source-size-linux-x64-*
+          path: matrix-evidence
+          merge-multiple: false
+
+      - name: Publish source-size comparison (also reports failed or missing variants)
+        shell: bash
+        run: |
+          set -euo pipefail
+          python - <<'PY'
+          import json, os
+          from pathlib import Path
+
+          expected = [(opt, lto) for opt in ("O3", "Os", "Oz") for lto in ("none", "thin")]
+          root = Path("matrix-evidence")
+          result = {}
+          for file in root.rglob("size-summary.json"):
+              # Only read the actual final measurement, not unrelated JSON.
+              if file.parent.name != "source-size":
+                  continue
+              metrics = json.loads(file.read_text(encoding="utf-8"))
+              key = (metrics["opt"], metrics["lto"])
+              if key not in expected or key in result:
+                  raise RuntimeError(f"Unexpected/duplicate size variant: {key}")
+              checks = list(file.parent.parent.rglob("jni-probe-summary.json"))
+              validation = json.loads(checks[0].read_text(encoding="utf-8")) if checks else None
+              validation_status = "missing"
+              if validation is not None:
+                  validation_status = (
+                      "passed (6 targets)"
+                      if validation.get("status") == "passed" and validation.get("scope", {}).get("all_six_targets")
+                      else f"{validation.get('status', 'unknown')} (check artifact)"
+                  )
+              result[key] = {"metrics": metrics, "validation_status": validation_status}
+
+          def mib(n):
+              return f"{n / (1024**2):.2f}"
+
+          def fmt_delta(value, baseline):
+              return f"{100 * (value / baseline - 1):+.2f}%"
+
+          baseline = result.get(("O3", "none"), {}).get("metrics", {}).get("stripped_bytes")
+          rows = [
+              "# Full-source patched JNI size matrix (Linux x64)",
+              "",
+              "LLVM 20.1.8, X86 + AArch64, Clang + LLD, same patches and strip policy.",
+              "All sizes are MiB; ZIP is the compressed stripped binary alone, not the complete SDK.",
+              "",
+              "| Optimization | LTO | Raw MiB | Stripped MiB | ZIP MiB | vs. O3/no LTO | GDCC/JVM validation |",
+              "|---|---|---:|---:|---:|---:|---|",
+          ]
+          for key in expected:
+              opt, lto = key
+              if key not in result:
+                  rows.append(f"| {opt} | {lto} | — | — | — | — | no size evidence |")
+                  continue
+              entry = result[key]
+              m = entry["metrics"]
+              delta = fmt_delta(m["stripped_bytes"], baseline) if baseline else "—"
+              rows.append(f"| {opt} | {lto} | {mib(m['raw_bytes'])} | {mib(m['stripped_bytes'])} | {mib(m['stripped_zip_bytes'])} | {delta} | {entry['validation_status']} |")
+
+          rows += ["", "## Isolated ThinLTO effect at fixed optimization level", "",
+                   "| Optimization | Stripped no LTO → ThinLTO (MiB) | Raw size delta vs no LTO | Stripped size delta | ZIP size delta |",
+                   "|---|---:|---:|---:|---:|"]
+          for opt in ("O3", "Os", "Oz"):
+              normal = result.get((opt, "none"), {}).get("metrics")
+              thin = result.get((opt, "thin"), {}).get("metrics")
+              if normal is None or thin is None:
+                  rows.append(f"| {opt} | — | — | — | — |")
+              else:
+                  rows.append(f"| {opt} | {mib(normal['stripped_bytes'])} → {mib(thin['stripped_bytes'])} | {fmt_delta(thin['raw_bytes'], normal['raw_bytes'])} | {fmt_delta(thin['stripped_bytes'], normal['stripped_bytes'])} | {fmt_delta(thin['stripped_zip_bytes'], normal['stripped_zip_bytes'])} |")
+
+          rows += ["", f"Measured configurations: {len(result)}/6.",
+                   "Missing sizes and failed functional validation are not counted as successful builds.",
+                   "A smaller result is not automatically the best production choice; compiler throughput and all target/JVM tests also matter.", ""]
+          report = "\n".join(rows)
+          output = Path("source-size-matrix")
+          output.mkdir(exist_ok=True)
+          (output / "summary.md").write_text(report, encoding="utf-8")
+          (output / "summary.json").write_text(json.dumps(
+              {"host": "linux-x64", "variants": [
+                  {"opt": opt, "lto": lto, **result.get((opt, lto), {"validation_status": "no size evidence"})}
+                  for opt, lto in expected
+              ]}, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+          print(report)
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as f:
+              f.write(report)
+          PY
+
+      - name: Upload aggregated comparison
+        if: always()
+        uses: actions/upload-artifact@v6
+        with:
+          name: gdcc-clang-lld-source-size-comparison-linux-x64
+          path: source-size-matrix/
+          if-no-files-found: warn
