@@ -1,0 +1,168 @@
+name: GDCC C-only Clang feature ablation
+on:
+  push:
+    branches: [probe-clang-jni-c-only-ablation]
+    paths:
+      - '.github/workflows/clang-lld-jni-c-only.yml'
+      - 'probe-clang-jni/c-only/**'
+      - 'probe-clang-jni/bridge.cpp'
+      - 'probe-clang-jni/build_distribution_native.py'
+      - 'probe-clang-jni/distribution-native/**'
+  workflow_dispatch:
+    inputs:
+      features:
+        type: string
+        description: Space-separated independent source ablations
+        default: 'bytecode targets objc offload parallel cxx'
+permissions:
+  contents: read
+concurrency:
+  group: c-only-ablation-${{ github.ref }}
+  cancel-in-progress: false
+jobs:
+  linux-x64:
+    name: Source-build C-only Clang, measure and validate six targets
+    runs-on: ubuntu-24.04
+    timeout-minutes: 355
+    env:
+      LLVM_BIN: /usr/lib/llvm-20/bin
+      FEATURES: ${{ inputs.features || 'bytecode targets objc offload parallel cxx' }}
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.13'
+          architecture: x64
+      - uses: actions/setup-java@v5
+        with:
+          java-version: '25'
+          distribution: temurin
+          architecture: x64
+      - name: Prepare disk and LLVM 20 bootstrap
+        shell: bash
+        run: |
+          set -euxo pipefail
+          if [[ "${RUNNER_ENVIRONMENT:-}" == github-hosted ]]; then
+            sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup /usr/local/share/boost
+          fi
+          curl -fsSL --retry 3 https://apt.llvm.org/llvm-snapshot.gpg.key |
+            sudo gpg --dearmor --yes -o /usr/share/keyrings/apt-llvm.gpg
+          echo 'deb [signed-by=/usr/share/keyrings/apt-llvm.gpg] https://apt.llvm.org/noble/ llvm-toolchain-noble-20 main' |
+            sudo tee /etc/apt/sources.list.d/llvm-20.list
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends clang-20 lld-20 llvm-20 cmake ninja-build binutils xz-utils
+          sudo apt-get clean
+          echo "$LLVM_BIN" >> "$GITHUB_PATH"
+          "$LLVM_BIN/clang" --version
+          "$LLVM_BIN/ld.lld" --version
+          java -version
+          df -h "$GITHUB_WORKSPACE"
+          free -h
+      - name: Apply real ablations, compile modified objects and full JNI
+        timeout-minutes: 330
+        shell: bash
+        run: |
+          set -euxo pipefail
+          JOBS="$(python - <<'PY'
+          import os
+          from pathlib import Path
+          kib=int(next(x.split()[1] for x in Path('/proc/meminfo').read_text().splitlines() if x.startswith('MemTotal:')))
+          print(max(1,min(4,len(os.sched_getaffinity(0)),kib//(3*1024*1024))))
+          PY
+          )"
+          flags=()
+          for feature in $FEATURES; do
+            case "$feature" in bytecode|targets|objc|offload|parallel|cxx) flags+=(--c-only-feature "$feature");;
+              *) echo "::error::Unknown ablation: $feature"; exit 1;; esac
+          done
+          test "${#flags[@]}" -gt 0
+          python -u probe-clang-jni/build_distribution_native.py \
+            --host linux-x64 --llvm-bin "$LLVM_BIN" --work dist-build \
+            --stage dist-native/linux-x64 --jobs "$JOBS" --c-only-preflight \
+            "${flags[@]}" 2>&1 | tee c-only-build.log
+          test -s dist-native/linux-x64/libgdcc_jni_probe.so
+          test -s dist-build/build/jni-link.map
+      - name: Measure actual stripped file, compressed bytes and link provenance
+        shell: bash
+        run: |
+          set -euxo pipefail
+          python -u probe-clang-jni/c-only/measure.py \
+            --native-lib dist-native/linux-x64/libgdcc_jni_probe.so \
+            --metadata dist-native/linux-x64/metadata.json \
+            --map dist-build/build/jni-link.map --out c-only-size \
+            2>&1 | tee c-only-size.log
+          python - <<'PY'
+          import json,os
+          j=json.load(open('c-only-size/summary.json'))
+          lines=['## Actual C-only ablation native size','',
+                 f"- Features: {', '.join(j['features'])}",
+                 f"- Previous final Linux x64: {j['reference']['bytes']:,} B",
+                 f"- New stripped native: {j['native_file_bytes']:,} B",
+                 f"- Savings: {j['saved_bytes']:,} B ({j['saved_percent']:.2f}%)",
+                 f"- Native DEFLATE level 6: {j['deflate_level6_bytes']:,} B",
+                 f"- Map attribution: {j['map_accounting']}"]
+          with open(os.environ['GITHUB_STEP_SUMMARY'],'a') as f:f.write('\n'.join(lines)+'\n')
+          PY
+      - name: Preserve measured native even if later runtime validation fails
+        uses: actions/upload-artifact@v6
+        with:
+          name: gdcc-c-only-unvalidated-linux-x64
+          path: dist-native/linux-x64/
+          if-no-files-found: error
+          compression-level: 6
+      - name: Validate C17/C23, Darwin C extensions and explicit unsupported-mode rejections
+        shell: bash
+        run: |
+          set -euxo pipefail
+          ulimit -c 0
+          python -u probe-clang-jni/c-only/test_features.py \
+            --native-lib dist-native/linux-x64/libgdcc_jni_probe.so \
+            --clang "$LLVM_BIN/clang" --out c-only-feature-validation \
+            2>&1 | tee c-only-feature-validation.log
+      - name: Install pinned Zig and GDCC reference toolchain
+        shell: bash
+        run: |
+          set -euxo pipefail
+          python probe-zig-clang/setup_matrix_tools.py \
+            --host linux-x64 --llvm-bin "$LLVM_BIN" \
+            --work matrix-tools --out matrix-tools.json
+      - name: Validate real GDCC on all six target platforms and fatal recovery
+        shell: bash
+        run: |
+          set -euxo pipefail
+          ulimit -c 0
+          python -u probe-clang-jni/run_jni_probe.py \
+            --native-lib dist-native/linux-x64/libgdcc_jni_probe.so \
+            --tools matrix-tools.json --out c-only-gdcc-validation \
+            --require-signal-clean --jit --repeat 3 2>&1 | tee c-only-gdcc-validation.log
+      - name: Publish verified native only after both regression suites pass
+        uses: actions/upload-artifact@v6
+        with:
+          name: gdcc-c-only-validated-linux-x64
+          path: dist-native/linux-x64/
+          if-no-files-found: error
+          compression-level: 6
+      - name: Preserve exact source, map and validation evidence
+        if: always()
+        uses: actions/upload-artifact@v6
+        with:
+          name: gdcc-c-only-ablation-evidence
+          path: |
+            c-only-*.log
+            dist-build/metadata.json
+            dist-build/c-only-patch-report.json
+            dist-build/c-only-preflight-targets.json
+            dist-build/build/CMakeCache.txt
+            dist-build/build/CMakeFiles/CMakeConfigureLog.yaml
+            dist-build/build/compile_commands.json
+            c-only-size/*.json
+            c-only-size/*.gz
+            c-only-feature-validation/*.json
+            c-only-feature-validation/*.tsv
+            c-only-feature-validation/*.log
+            c-only-gdcc-validation/**/*.json
+            c-only-gdcc-validation/**/*.txt
+            c-only-gdcc-validation/**/*.tsv
+            c-only-gdcc-validation/**/*.log
+            hs_err_pid*.log
+          if-no-files-found: warn

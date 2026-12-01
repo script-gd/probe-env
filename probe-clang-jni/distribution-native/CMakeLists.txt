@@ -26,6 +26,9 @@ target_include_directories(gdcc_jni_probe SYSTEM PRIVATE
   "${LLVM_BINARY_DIR}/tools/lld/include"
   ${JNI_INCLUDE_DIRS})
 target_compile_features(gdcc_jni_probe PRIVATE cxx_std_17)
+if(GDCC_CLANG_C_ONLY)
+  target_compile_definitions(gdcc_jni_probe PRIVATE GDCC_CLANG_C_ONLY=1)
+endif()
 if(WIN32)
   target_compile_options(gdcc_jni_probe PRIVATE /EHsc)
   target_compile_definitions(gdcc_jni_probe PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)

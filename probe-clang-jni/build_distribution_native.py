@@ -376,8 +376,17 @@ def main() -> None:
     ap.add_argument("--jobs", type=int, default=min(os.cpu_count() or 1, 4))
     ap.add_argument("--thinlto-jobs", type=int, default=2)
     ap.add_argument("--cmake-arg", action="append", default=[])
+    ap.add_argument("--c-only-feature", action="append", default=[],
+                    choices=("bytecode", "targets", "offload", "parallel", "objc", "cxx"),
+                    help="Apply a real source ablation; may repeat. Experimental Linux x64 only.")
+    ap.add_argument("--c-only-preflight", action="store_true",
+                    help="Compile modified source objects before the complete native target.")
     args = ap.parse_args()
     host_check(args.host)
+    if args.c_only_feature and args.host != "linux-x64":
+        ap.error("C-only source ablations are initially limited to Linux x64")
+    if args.c_only_preflight and not args.c_only_feature:
+        ap.error("preflight requires --c-only-feature")
     if args.jobs < 1 or args.thinlto_jobs < 1:
         ap.error("job counts must be positive")
     os_name = args.host.split("-")[0]
@@ -412,6 +421,22 @@ def main() -> None:
             units, patches = patched_sources(source)
         metadata.update(source=source_record, patched_units=units, patches=patches,
                         source_preparation_seconds=time.monotonic() - start)
+        if args.c_only_feature:
+            import importlib.util
+            patcher = PROJECT.parent / "c-only" / "apply.py"
+            spec = importlib.util.spec_from_file_location("gdcc_c_only_apply", patcher)
+            if spec is None or spec.loader is None:
+                raise RuntimeError(f"Cannot load {patcher}")
+            module = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(module)
+            patch_report = module.apply(source, args.c_only_feature)
+            save(work / "c-only-patch-report.json", patch_report)
+            metadata.update(c_only_features=patch_report["features"],
+                            c_only_changed_files=patch_report["changed_files_total"])
+            save(metadata_path, metadata)
+            tool_flags += ["-DGDCC_CLANG_C_ONLY=ON",
+                           "-DCMAKE_C_FLAGS=-DLLVM_GDCC_EMBEDDED=1 -DGDCC_CLANG_C_ONLY=1",
+                           "-DCMAKE_CXX_FLAGS=-DLLVM_GDCC_EMBEDDED=1 -DGDCC_CLANG_C_ONLY=1"]
         cmake = ["cmake", "-S", source / "llvm", "-B", build, "-G", "Ninja",
                  "-DCMAKE_BUILD_TYPE=Release", *tool_flags,
                  "-DLLVM_ENABLE_PROJECTS=clang;lld",
@@ -448,6 +473,22 @@ def main() -> None:
                         disk_after_configure=disk_info(work))
         save(metadata_path, metadata)
         build_start = time.monotonic()
+        if args.c_only_preflight:
+            # Let Ninja satisfy generated header/TableGen dependencies, but
+            # compile patched translation units before the many unrelated
+            # unmodified LLVM TUs. Reuse every successful object in the full build.
+            changed = {str((source / p).resolve()) for p in patch_report["changed_paths"]}
+            bridge = str((PROJECT.parent / "bridge.cpp").resolve())
+            commands = json.loads((build / "compile_commands.json").read_text(encoding="utf-8"))
+            outputs = list(dict.fromkeys(e["output"] for e in commands
+                if "output" in e and str(Path(e["file"]).resolve()) in changed | {bridge}))
+            if not outputs:
+                raise RuntimeError("No patched TU preflight targets found")
+            save(work / "c-only-preflight-targets.json", outputs)
+            print(f"Beginning C-only preflight for {len(outputs)} objects", flush=True)
+            # Ninja accepts relative object paths from compile_commands output.
+            invoke(["ninja", "-C", build, "-j", str(args.jobs), "-k", "3", *outputs])
+            print("C-only object preflight completed", flush=True)
         invoke(["cmake", "--build", build, "--target", "gdcc_jni_probe",
                 "--parallel", str(args.jobs)])
         library = build / "lib" / name

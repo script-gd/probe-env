@@ -2,6 +2,13 @@
 #include <jni.h>
 #include <clang/Basic/Diagnostic.h>
 #include <clang/Basic/DiagnosticOptions.h>
+#ifdef GDCC_CLANG_C_ONLY
+#include <clang/Basic/LangOptions.h>
+#include <clang/Basic/TargetOptions.h>
+#include <clang/Frontend/FrontendOptions.h>
+#include <clang/Lex/PreprocessorOptions.h>
+#include <llvm/TargetParser/Triple.h>
+#endif
 #include <clang/CodeGen/CodeGenAction.h>
 #include <clang/Driver/Compilation.h>
 #include <clang/Driver/Driver.h>
@@ -72,8 +79,62 @@ std::vector<const char *> ptrs(const std::vector<std::string> &args) {
     return out;
 }
 
+#ifdef GDCC_CLANG_C_ONLY
+// The C-only ablation changes compiler implementation assumptions. Fail
+// explicitly before entering the reduced frontend; these are contract checks,
+// not the size-reduction patch itself. This probe is not a sandbox.
+bool cOnlyTriple(llvm::StringRef text) {
+    llvm::Triple triple(llvm::Triple::normalize(text));
+    return (triple.getArch() == llvm::Triple::x86_64 ||
+            triple.getArch() == llvm::Triple::aarch64) &&
+           (triple.isOSLinux() || triple.isOSWindows() || triple.isMacOSX());
+}
+
+bool cOnlyArgs(llvm::ArrayRef<const char *> args, llvm::raw_ostream &log) {
+    auto reject = [&](llvm::StringRef arg) {
+        log << "GDCC C-only: unsupported compiler argument: " << arg << '\n';
+        return false;
+    };
+    for (size_t i = 0; i < args.size(); ++i) {
+        llvm::StringRef s(args[i]);
+        if (s == "-x") {
+            if (++i >= args.size()) return reject(s);
+            llvm::StringRef lang(args[i]);
+            if (lang != "c" && lang != "cpp-output") return reject(lang);
+        } else if (s == "-xc++" || s == "-xobjective-c" || s == "-xobjective-c++" ||
+                   s == "-xcuda" || s == "-xhip" || s == "-xhlsl" || s == "-xassembler") {
+            return reject(s);
+        } else if (s == "-target" || s == "--target" || s == "-triple") {
+            if (++i >= args.size() || !cOnlyTriple(args[i])) return reject(s);
+        } else if (s.starts_with("--target=") || s.starts_with("-target=")) {
+            if (!cOnlyTriple(s.split('=').second)) return reject(s);
+        } else if ((s.starts_with("-std=") || s.starts_with("--std=")) &&
+                   s.contains("++")) {
+            return reject(s);
+        } else if (s.starts_with("@") ||
+                   s.starts_with("-fopenmp") || s.starts_with("-fopenacc") ||
+                   s == "-fexperimental-new-constant-interpreter" ||
+                   s.starts_with("-fobjc") || s.starts_with("-fcuda") ||
+                   s.starts_with("--cuda") || s.starts_with("-fhip") ||
+                   s.starts_with("--hip") || s.starts_with("-fsycl") ||
+                   s.starts_with("-fhlsl") || s.starts_with("--offload") ||
+                   s.starts_with("-foffload") ||
+                   s == "-include-pch" || s == "-include-pth" ||
+                   s == "-fmodules" || s == "-fcxx-modules" ||
+                   s.starts_with("-fmodule-file") || s.starts_with("-fmodule-map-file") ||
+                   s.starts_with("-fprebuilt-module-path") || s == "-ast-merge") {
+            return reject(s);
+        }
+    }
+    return true;
+}
+#endif
+
 int clangCompile(llvm::ArrayRef<const char *> argv, llvm::raw_ostream &log) {
     if (argv.size() < 2) { log << "Missing Clang driver argv\n"; return 2; }
+#ifdef GDCC_CLANG_C_ONLY
+    if (!cOnlyArgs(argv.drop_front(), log)) return 2;
+#endif
     // The only supported operation is a trusted one-TU C object compilation.
     // Do not call Driver::ExecuteCompilation(), driver main, or cc1_main.
     llvm::IntrusiveRefCntPtr<clang::DiagnosticOptions> driverOptions(new clang::DiagnosticOptions());
@@ -100,9 +161,28 @@ int clangCompile(llvm::ArrayRef<const char *> argv, llvm::raw_ostream &log) {
             log << "Unsupported global/plugin/LTO option: " << s << '\n'; return 2;
         }
     }
+#ifdef GDCC_CLANG_C_ONLY
+    if (!cOnlyArgs(cc1.drop_front(), log)) return 2;
+#endif
     auto invocation = std::make_shared<clang::CompilerInvocation>();
     if (!clang::CompilerInvocation::CreateFromArgs(*invocation, cc1.drop_front(), driverDiags, argv[0]))
         return 1;
+#ifdef GDCC_CLANG_C_ONLY
+    const auto &lang = invocation->getLangOpts();
+    const auto &inputs = invocation->getFrontendOpts().Inputs;
+    if (inputs.size() != 1 ||
+        inputs.front().getKind().getLanguage() != clang::Language::C ||
+        inputs.front().getKind().getFormat() != clang::InputKind::Source ||
+        lang.Modules || !invocation->getPreprocessorOpts().ImplicitPCHInclude.empty() ||
+        !invocation->getFrontendOpts().ModuleFiles.empty() ||
+        !invocation->getFrontendOpts().ASTMergeFiles.empty() ||
+        lang.CPlusPlus || lang.ObjC || lang.OpenMP || lang.OpenACC ||
+        lang.CUDA || lang.HIP || lang.SYCLIsDevice || lang.SYCLIsHost ||
+        lang.HLSL || !cOnlyTriple(invocation->getTargetOpts().Triple)) {
+        log << "GDCC C-only: compiler invocation must be one C input for the six supported targets\n";
+        return 2;
+    }
+#endif
     if (invocation->getFrontendOpts().ProgramAction != clang::frontend::EmitObj) {
         log << "Only EmitObj is supported\n"; return 2;
     }
