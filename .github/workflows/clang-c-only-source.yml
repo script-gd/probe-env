@@ -1,0 +1,24 @@
+name: GDCC C-only ablation pinned source
+on:
+  push:
+    branches: [probe-clang-jni-c-only-ablation]
+    paths: ['.github/workflows/clang-c-only-source.yml']
+permissions:
+  contents: read
+jobs:
+  pinned-source:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Retrieve verified LLVM 20.1.8 source
+        shell: bash
+        run: |
+          set -euxo pipefail
+          curl -fL --retry 3 -o llvm-project-20.1.8.src.tar.xz https://github.com/llvm/llvm-project/releases/download/llvmorg-20.1.8/llvm-project-20.1.8.src.tar.xz
+          echo '6898f963c8e938981e6c4a302e83ec5beb4630147c7311183cf61069af16333d  llvm-project-20.1.8.src.tar.xz' | sha256sum -c -
+      - uses: actions/upload-artifact@v6
+        with:
+          name: gdcc-c-only-pinned-llvm-source
+          path: llvm-project-20.1.8.src.tar.xz
+          compression-level: 0
+          retention-days: 3
