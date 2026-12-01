@@ -146,7 +146,8 @@ jobs:
             distribution-validation/**/*.log
             distribution-validation/**/*.txt
             distribution-validation/**/protocol.tsv
-            **/hs_err_pid*.log
+            hs_err_pid*.log
+            distribution-validation/**/hs_err_pid*.log
           if-no-files-found: warn
 
   windows:
@@ -244,7 +245,8 @@ jobs:
             distribution-validation/**/*.log
             distribution-validation/**/*.txt
             distribution-validation/**/protocol.tsv
-            **/hs_err_pid*.log
+            hs_err_pid*.log
+            distribution-validation/**/hs_err_pid*.log
           if-no-files-found: warn
 
   macos:
@@ -345,7 +347,8 @@ jobs:
             distribution-validation/**/*.log
             distribution-validation/**/*.txt
             distribution-validation/**/protocol.tsv
-            **/hs_err_pid*.log
+            hs_err_pid*.log
+            distribution-validation/**/hs_err_pid*.log
           if-no-files-found: warn
 
   resources:

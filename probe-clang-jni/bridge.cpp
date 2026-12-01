@@ -168,8 +168,29 @@ Result runNative(int op, const std::vector<std::string> &args) {
         {
             llvm::CrashRecoveryContext crc;
             crc.DumpStackAndCleanupOnFailure = false;
+#if defined(_WIN32) && (defined(_M_ARM64) || defined(__aarch64__))
+            // Windows ARM64 CRT longjmp unwinds native frames. Keep the
+            // C++ exception handlers outside the explicit recovery point:
+            // the observed clang-cl + ThinLTO failure is consistent with
+            // unwinding across the former catch scope inside the callback;
+            // the nested LLD CRC (no bridge catch in between) passed.
+            // All explicit exits still use the real LLVM fatal/Process::Exit
+            // paths; the strict return/poison/signal tests are unchanged.
+            bool returned = true;
+            try {
+                if (op == 2 || op == 3) {
+                    returned = crc.RunSafely([op] {
+                        if (op == 2)
+                            llvm::report_fatal_error("JNI probe: explicit LLVM fatal error", false);
+                        else
+                            llvm::sys::Process::Exit(72);
+                    });
+                } else {
+                    returned = crc.RunSafely([&] {
+#else
             const bool returned = crc.RunSafely([&] {
                 try {
+#endif
                     if (op == 0) {
                         std::call_once(initTargets, [] {
                             LLVMInitializeX86TargetInfo();
@@ -200,6 +221,17 @@ Result runNative(int op, const std::vector<std::string> &args) {
                     } else {
                         llvm::sys::Process::Exit(72);
                     }
+#if defined(_WIN32) && (defined(_M_ARM64) || defined(__aarch64__))
+                    });
+                }
+            } catch (const std::exception &e) {
+                result.code = 73; result.canRunAgain = false;
+                diagnostics << "C++ exception at bridge boundary: " << e.what() << '\n';
+            } catch (...) {
+                result.code = 73; result.canRunAgain = false;
+                diagnostics << "Unknown C++ exception at bridge boundary\n";
+            }
+#else
                 } catch (const std::exception &e) {
                     result.code = 73; result.canRunAgain = false;
                     diagnostics << "C++ exception at bridge boundary: " << e.what() << '\n';
@@ -208,6 +240,7 @@ Result runNative(int op, const std::vector<std::string> &args) {
                     diagnostics << "Unknown C++ exception at bridge boundary\n";
                 }
             });
+#endif
             if (!returned) {
                 result.code = crc.RetCode;
                 result.canRunAgain = false;
