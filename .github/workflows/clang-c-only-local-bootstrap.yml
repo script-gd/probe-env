@@ -1,0 +1,312 @@
+name: GDCC C-only local bootstrap toolkit (prebuilt packages only)
+
+# This job is an acquisition/packing step, NOT a GDCC/LLVM compile.
+# All project source compilation is performed in the local workspace.
+on:
+  push:
+    branches:
+      - probe-clang-jni-c-only-ablation
+    paths:
+      - '.github/workflows/clang-c-only-local-bootstrap.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: clang-c-only-local-bootstrap-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  package-stock-tools:
+    name: Package relocatable prebuilt Linux x64 LLVM 20.1.8 toolkit
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    steps:
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.13'
+          architecture: x64
+      - uses: actions/setup-java@v5
+        with:
+          java-version: '25'
+          distribution: temurin
+          architecture: x64
+
+      - name: Acquire pinned-version stock bootstrap tools
+        shell: bash
+        run: |
+          set -euxo pipefail
+          curl -fsSL --retry 3 https://apt.llvm.org/llvm-snapshot.gpg.key |
+            sudo gpg --dearmor --yes -o /usr/share/keyrings/apt-llvm.gpg
+          echo 'deb [signed-by=/usr/share/keyrings/apt-llvm.gpg] https://apt.llvm.org/noble/ llvm-toolchain-noble-20 main' |
+            sudo tee /etc/apt/sources.list.d/llvm-20.list
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends clang-20 lld-20 llvm-20 llvm-20-dev libclang-20-dev cmake ninja-build xz-utils
+          /usr/lib/llvm-20/bin/clang --version
+          /usr/lib/llvm-20/bin/ld.lld --version
+          test "$(/usr/lib/llvm-20/bin/llvm-config --version)" = 20.1.8
+          dpkg-query -W -f='${Package} ${Version}\n' clang-20 llvm-20 lld-20 llvm-20-dev cmake ninja-build | tee package-versions.txt
+
+      - name: Stage only prebuilt executables, dependency DSOs, resource headers and JNI headers
+        shell: bash
+        run: |
+          set -euxo pipefail
+          python - <<'PY'
+          import hashlib, json, os, re, shutil, subprocess
+          from pathlib import Path
+
+          root = Path("staging/llvm20-bootstrap").resolve()
+          llvm = Path("/usr/lib/llvm-20/bin")
+          out_bin = root / "llvm/bin"
+          aux = root / "aux/bin"
+          deps = root / "deps"
+          gcc_runtime = root / "gcc-runtime-optional"
+          for path in (out_bin, aux, deps, gcc_runtime, root/"jdk"):
+              path.mkdir(parents=True, exist_ok=True)
+          jdk = Path(os.environ["JAVA_HOME"])
+          records = {}
+          executables = set()
+          required = (
+              "clang", "clang++", "ld.lld", "lld-link", "ld64.lld",
+              "llvm-ar", "llvm-ranlib", "llvm-nm", "llvm-strip", "llvm-readelf",
+              "llvm-readobj", "llvm-size", "llvm-objdump", "llvm-objcopy",
+              "llvm-config", "llvm-dis", "llvm-link", "llvm-as",
+          )
+          optional = (
+              "clang-20", "clang-cl", "clang-cpp", "lld", "llvm-lib",
+              "llvm-tblgen", "llvm-min-tblgen", "clang-tblgen",
+              "llvm-bcanalyzer", "llvm-extract",
+          )
+          def digest(path):
+              with path.open("rb") as handle:
+                  return hashlib.file_digest(handle, "sha256").hexdigest()
+
+          def copy_file(source, dest):
+              source = source.resolve(strict=True)
+              if not dest.exists():
+                  shutil.copy2(source, dest)
+              elif digest(dest) != digest(source):
+                  raise RuntimeError(f"Conflicting file: {source} -> {dest}")
+              return source
+
+          def alias(source, dest):
+              source = source.resolve(strict=True)
+              real_dest = dest.parent / source.name
+              copy_file(source, real_dest)
+              if dest != real_dest:
+                  if dest.is_symlink():
+                      if os.readlink(dest) != real_dest.name:
+                          raise RuntimeError(f"Conflicting alias: {dest}")
+                  elif dest.exists():
+                      if digest(dest) != digest(real_dest):
+                          raise RuntimeError(f"Conflicting alias file: {dest}")
+                  else:
+                      dest.symlink_to(real_dest.name)
+              return real_dest
+
+          for name in required + optional:
+              path = llvm / name
+              if not path.is_file():
+                  if name in required:
+                      raise RuntimeError(f"Missing required stock tool {path}")
+                  print(f"Optional native tool not packaged by apt: {name}")
+                  continue
+              real_dest = alias(path, out_bin / name)
+              executables.add(path.resolve())
+              records[name] = {"source": str(path.resolve()), "staged_name": str((out_bin/name).relative_to(root))}
+          for name in ("cmake", "ninja"):
+              path = Path("/usr/bin") / name
+              alias(path, aux / name)
+              executables.add(path.resolve())
+              records[name] = {"source": str(path.resolve()), "staged_name": str((aux/name).relative_to(root))}
+
+          # Clang locates its resource-dir relative to its true binary path.
+          resource = Path(subprocess.check_output([llvm/"clang", "-print-resource-dir"], text=True).strip())
+          expected = resource/"include"
+          if not (expected/"stddef.h").is_file():
+              raise RuntimeError(f"Clang resource headers missing: {expected}")
+          shutil.copytree(expected, root/"llvm/lib/clang"/resource.name/"include")
+          # Keep CMake's module tree relative to aux/bin/cmake. No static
+          # LLVM/Clang development archives or SDK files are staged.
+          cmake_dirs = sorted(Path("/usr/share").glob("cmake-[0-9]*"))
+          if not cmake_dirs:
+              raise RuntimeError("Missing CMake module directory")
+          for p in cmake_dirs:
+              if p.is_dir():
+                  shutil.copytree(p, root/"aux/share"/p.name)
+          shutil.copytree(jdk/"include", root/"jdk/include")
+
+          # ldd prints the entire dependency graph. Recursively check every
+          # stock executable and DSO, preserve SONAME aliases with relative
+          # links, and copy each distinct actual file once.
+          glibc = re.compile(r"^(?:ld-linux[^/]*|lib(?:c|m|pthread|dl|rt|util|resolv|anl|thread_db|nss_[^/]+)\.so(?:\..*)?)$")
+          # The local Debian GCC toolchain supplies its own libstdc++/libgcc_s
+          # (usually newer than Ubuntu's). Keep these separate so a global
+          # LD_LIBRARY_PATH cannot shadow the local GCC C++ ABI libraries.
+          gcc = re.compile(r"^lib(?:stdc\+\+|gcc_s)\.so(?:\..*)?$")
+          resolved = set()
+          dep_sources = {}
+          def dependency_lines(path, env=None):
+              result = subprocess.run(["ldd", str(path)], text=True, capture_output=True, env=env)
+              log = result.stdout + result.stderr
+              if "not found" in log:
+                  raise RuntimeError(f"Missing dependency for {path}:\n{log}")
+              if result.returncode and "not a dynamic executable" not in log and "statically linked" not in log:
+                  raise RuntimeError(f"ldd failed for {path}:\n{log}")
+              for line in result.stdout.splitlines():
+                  m = re.match(r"\s*(\S+)\s+=>\s+(/\S+)\s+\(", line)
+                  if m:
+                      yield m.group(1), Path(m.group(2))
+                      continue
+                  m = re.match(r"\s*(/\S+)\s+\(", line)
+                  if m:
+                      path = Path(m.group(1))
+                      yield path.name, path
+
+          def process_deps(exe):
+              if exe in resolved:
+                  return
+              resolved.add(exe)
+              for soname, source in dependency_lines(exe):
+                  if glibc.fullmatch(soname):
+                      continue
+                  target_dir = gcc_runtime if gcc.fullmatch(soname) else deps
+                  source = alias(source, target_dir/soname)
+                  dep_sources[soname] = {"source": str(source), "staged_name": str((target_dir/soname).relative_to(root))}
+                  process_deps(source)
+          for exe in sorted(executables):
+              process_deps(exe)
+
+          # Inspect all selected artifacts, not only their compressed size.
+          # Disallow static compiler archives in the distribution.
+          files = {}
+          for p in sorted(root.rglob("*")):
+              rel = p.relative_to(root).as_posix()
+              if p.is_symlink():
+                  target = os.readlink(p)
+                  if Path(target).is_absolute() or "/" in target:
+                      raise RuntimeError(f"Nonrelocatable symlink {p} -> {target}")
+                  files[rel] = {"symlink": target}
+              elif p.is_file():
+                  if p.suffix == ".a":
+                      raise RuntimeError(f"Unexpected static archive in stock toolkit: {p}")
+                  files[rel] = {"bytes": p.stat().st_size, "sha256": digest(p)}
+          info = {
+              "scope": "prebuilt package acquisition only; no LLVM/GDCC source compilation",
+              "llvm_version": "20.1.8",
+              "architecture": "linux-x64",
+              "reference_packages": Path("package-versions.txt").read_text(),
+              "glibc_policy": "Requires compatible host glibc; glibc not distributed",
+              "gcc_runtime_policy": "Use host libstdc++ and libgcc_s by default; optional staged versions not on normal LD_LIBRARY_PATH",
+              "tools": records,
+              "non_glibc_dynamic_dependencies": dep_sources,
+              "files": files,
+          }
+          (root/"MANIFEST.json").write_text(json.dumps(info, indent=2) + "\n")
+          print("Exact file payload bytes:", sum(x.get("bytes",0) for x in files.values()))
+          print("Optional TableGen tools:", [x for x in records if "tblgen" in x])
+          print("Staged dependencies:", sorted(dep_sources))
+          PY
+          cat > staging/llvm20-bootstrap/README.txt <<'EOF'
+          Local-only bootstrap tools for LLVM 20.1.8 x86-64 Linux.
+          This tar archive contains stock apt binaries/DSOs, not a rebuilt LLVM.
+
+          After extracting beneath the writable workspace, use a shell:
+
+            TOOLKIT="$(realpath ./llvm20-bootstrap)"
+            export PATH="$TOOLKIT/aux/bin:$TOOLKIT/llvm/bin:$PATH"
+            export LD_LIBRARY_PATH="$TOOLKIT/deps${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+            "$TOOLKIT/llvm/bin/clang" --version
+            "$TOOLKIT/llvm/bin/ld.lld" --version
+            cmake --version
+            ninja --version
+
+          The portable JDK directory contains only official JNI headers.
+          To satisfy CMake FindJNI(JVM) with an installed local Java runtime:
+
+            LOCAL_JRE="$(dirname "$(dirname "$(readlink -f "$(command -v java)")")")"
+            mkdir -p "$TOOLKIT/jdk/lib/server" "$TOOLKIT/jdk/bin"
+            ln -s "$LOCAL_JRE/lib/server/libjvm.so" "$TOOLKIT/jdk/lib/server/libjvm.so"
+            ln -s "$LOCAL_JRE/bin/java" "$TOOLKIT/jdk/bin/java"
+            export JAVA_HOME="$TOOLKIT/jdk"
+
+          This header overlay is for compilation only, not a full JDK; javac
+          is not included. Use the local JRE's actual libjvm.so.
+
+          The normal LD_LIBRARY_PATH omits gcc-runtime-optional; use the host
+          distro's C++ ABI libs. Requires a compatible x86-64 Linux host
+          glibc, local GCC/libstdc++ headers, standard binutils and Python.
+          Use --llvm-bin "$TOOLKIT/llvm/bin" in the source-build driver.
+          MANIFEST.json records every stock file and SONAME alias.
+          EOF
+
+      - name: Archive and independently verify relocation
+        shell: bash
+        run: |
+          set -euxo pipefail
+          mkdir -p portable-toolkit relocated-check
+          XZ_OPT='-T2 -3' tar -cJf portable-toolkit/llvm20-bootstrap-linux-x64.tar.xz -C staging llvm20-bootstrap
+          root="$PWD/relocated-check/llvm20-bootstrap"
+          tar -xJf portable-toolkit/llvm20-bootstrap-linux-x64.tar.xz -C relocated-check
+          # Validation only: query versions, inspect DSOs and preprocess an
+          # include. No project source is compiled on this runner.
+          export PATH="$root/aux/bin:$root/llvm/bin:$PATH"
+          export LD_LIBRARY_PATH="$root/deps"
+          {
+            "$root/llvm/bin/clang" --version
+            "$root/llvm/bin/clang++" --version
+            "$root/llvm/bin/ld.lld" --version
+            "$root/llvm/bin/lld-link" --version
+            "$root/llvm/bin/llvm-ar" --version
+            "$root/llvm/bin/llvm-nm" --version
+            "$root/llvm/bin/llvm-strip" --version
+            "$root/llvm/bin/llvm-config" --version
+            "$root/aux/bin/cmake" --version
+            "$root/aux/bin/ninja" --version
+            for tool in "$root/llvm/bin/llvm-tblgen" "$root/llvm/bin/llvm-min-tblgen" "$root/llvm/bin/clang-tblgen"; do
+              if [[ -x "$tool" ]]; then "$tool" --version; fi
+            done
+            resource_dir="$("$root/llvm/bin/clang" -print-resource-dir)"
+            echo "Relocated Clang resource dir: $resource_dir"
+            [[ "$resource_dir" == "$root/"* ]]
+            test -s "$resource_dir/include/stddef.h"
+            test -s "$root/jdk/include/jni.h"
+            test -s "$root/jdk/include/linux/jni_md.h"
+            printf '#include <stddef.h>\n#include <stdint.h>\n' |
+              "$root/llvm/bin/clang" -x c -E - >/dev/null
+            "$root/aux/bin/cmake" -E capabilities
+          } 2>&1 | tee portable-toolkit/relocation-verification.log
+          python - "$root" <<'PY'
+          import json, os, re, subprocess, sys
+          from pathlib import Path
+          root = Path(sys.argv[1]).resolve()
+          m = json.loads((root/"MANIFEST.json").read_text())
+          allowed_host = re.compile(r"^(?:ld-linux[^/]*|lib(?:c|m|pthread|dl|rt|util|resolv|anl|thread_db|nss_[^/]+|stdc\+\+|gcc_s)\.so(?:\..*)?)$")
+          for tool in m["tools"].values():
+              path = root/tool["staged_name"]
+              p = subprocess.run(["ldd", str(path)], text=True, capture_output=True)
+              if "not found" in p.stdout + p.stderr:
+                  raise RuntimeError(f"Unresolved dependency {path}: {p.stdout} {p.stderr}")
+              for line in p.stdout.splitlines():
+                  match = re.match(r"\s*(\S+)\s+=>\s+(/\S+)\s+\(", line)
+                  if not match:
+                      continue
+                  soname, dest = match.groups()
+                  if not allowed_host.fullmatch(soname) and not Path(dest).resolve().is_relative_to(root):
+                      raise RuntimeError(f"{path}: dependency escaped extracted archive: {soname} => {dest}")
+          print("All non-system dependencies resolve within the relocated toolkit.")
+          PY
+          cp "$root/MANIFEST.json" "$root/README.txt" portable-toolkit/
+          sha256sum portable-toolkit/llvm20-bootstrap-linux-x64.tar.xz | tee portable-toolkit/SHA256SUM
+          stat -c 'Archive: %n%nExact bytes: %s' portable-toolkit/llvm20-bootstrap-linux-x64.tar.xz
+          du -h portable-toolkit/llvm20-bootstrap-linux-x64.tar.xz
+
+      - name: Upload portable stock toolkit archive
+        uses: actions/upload-artifact@v6
+        with:
+          name: gdcc-c-only-local-bootstrap-linux-x64
+          path: portable-toolkit/
+          compression-level: 0
+          if-no-files-found: error
+
