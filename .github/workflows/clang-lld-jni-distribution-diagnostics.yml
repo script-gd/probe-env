@@ -24,7 +24,7 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p diagnostics
-          gh api "repos/$REPO/actions/jobs/142396053804/logs" > diagnostics/original-job-log
+          gh api --allow-escape-sequences "repos/$REPO/actions/jobs/142396053804/logs" > diagnostics/original-job-log
           python - <<'PY'
           import json, re, zipfile
           from pathlib import Path
@@ -34,6 +34,8 @@ jobs:
                   log="\n".join(z.read(n).decode("utf-8-sig", errors="replace") for n in z.namelist() if not n.endswith("/"))
           else:
               log=p.read_text(encoding="utf-8-sig", errors="replace")
+          log=re.sub(r"\x1b\[[0-?]*[ -/]*[@-~]", "", log)
+          log=re.sub(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]", "", log)
           lines=[re.sub(r"^\S+Z\s", "", line) for line in log.splitlines()]
           # Restrict to the actual validation step; omit unrelated build/setup
           # logs and never print the Actions API token.
