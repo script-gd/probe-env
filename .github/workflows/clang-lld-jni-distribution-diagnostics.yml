@@ -1,0 +1,68 @@
+name: GDCC distribution failed-job diagnostics
+
+on:
+  push:
+    branches:
+      - probe-clang-jni-distribution-jars-recovery
+    paths:
+      - '.github/workflows/clang-lld-jni-distribution-diagnostics.yml'
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  diagnose:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    env:
+      GH_TOKEN: ${{ github.token }}
+      REPO: ${{ github.repository }}
+    steps:
+      - name: Retrieve original Windows ARM64 job log via Actions API
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p diagnostics
+          gh api "repos/$REPO/actions/jobs/142396053804/logs" > diagnostics/original-job-log
+          python - <<'PY'
+          import json, re, zipfile
+          from pathlib import Path
+          p=Path("diagnostics/original-job-log")
+          if zipfile.is_zipfile(p):
+              with zipfile.ZipFile(p) as z:
+                  log="\n".join(z.read(n).decode("utf-8-sig", errors="replace") for n in z.namelist() if not n.endswith("/"))
+          else:
+              log=p.read_text(encoding="utf-8-sig", errors="replace")
+          lines=[re.sub(r"^\S+Z\s", "", line) for line in log.splitlines()]
+          # Restrict to the actual validation step; omit unrelated build/setup
+          # logs and never print the Actions API token.
+          start=next((i for i,line in enumerate(lines)
+                      if "##[group]Run" in line and "run_jni_probe.py" in line), None)
+          if start is None:
+              matches=[i for i,line in enumerate(lines) if "run_jni_probe.py" in line]
+              start=matches[-1] if matches else max(0,len(lines)-2500)
+          end=next((i for i in range(start+1,len(lines))
+                    if "##[group]Run actions/upload-artifact" in lines[i]),len(lines))
+          part=lines[start:end]
+          Path("diagnostics/validation.log").write_text("\n".join(part)+"\n",encoding="utf-8")
+          print(f"Validation excerpt: {len(part)} lines")
+          interesting=re.compile(r"JNI_CASE_FAIL|JAVA_ALIVE|GDCC_PROJECT_|fatal-jvm|exit-jvm|lld-fatal-jvm|Traceback|Error:|Exception|\bfailed\b|\bfailure\b|signal_snapshots_equal|signal handler|hs_err|##\[error\]",re.I)
+          for line in [row for row in part if interesting.search(row)][-100:]:
+              print(line[:2500])
+          print("\nLAST 120 LINES OF VALIDATION STEP")
+          for line in part[-120:]:
+              print(line[:2500])
+          # Capture evidence-upload error independently.
+          for line in lines:
+              if "EPERM" in line or "operation not permitted, stat" in line:
+                  print(line[:2000])
+          p.unlink()
+          PY
+      - name: Upload scoped original validation evidence
+        if: always()
+        uses: actions/upload-artifact@v6
+        with:
+          name: gdcc-distribution-failure-diagnostics
+          path: diagnostics/validation.log
+          if-no-files-found: warn
