@@ -210,11 +210,16 @@ def main() -> None:
             metadata["tablegen"] = "matching installed native tools"
         else:
             metadata["tablegen"] = "built from pinned source"
+        # CMake's initial compiler test runs before LLVM_USE_LINKER takes
+        # effect. CMAKE_LINKER by itself does not change clang's driver linker,
+        # and BFD rejects the LLD-specific ThinLTO switches. Pin the driver
+        # link selection from the first configure-time test in every variant.
+        link_flags = f"-fuse-ld={linker}"
         if args.lto == "thin":
-            link_limits = (f"-Wl,--thinlto-jobs={args.thinlto_jobs} "
+            link_flags += (f" -Wl,--thinlto-jobs={args.thinlto_jobs} "
                            "-Wl,--thinlto-cache-policy=cache_size_bytes=1g")
-            cmake.extend([f"-DCMAKE_SHARED_LINKER_FLAGS={link_limits}",
-                          f"-DCMAKE_EXE_LINKER_FLAGS={link_limits}"])
+        cmake.extend([f"-DCMAKE_SHARED_LINKER_FLAGS={link_flags}",
+                      f"-DCMAKE_EXE_LINKER_FLAGS={link_flags}"])
         metadata["cmake_argv"] = list(map(str, cmake))
         save(metadata_path, metadata)
 
