@@ -126,6 +126,34 @@ def apply(root: Path) -> dict:
     require("err_builtin_target_unsupported" in load(name),
             f"{name}: existing unsupported builtin diagnostic missing")
 
+    # CGCall has a SPIR ABI dispatch independent of the target factory.
+    # Its implementation is in the excluded Targets/SPIR.cpp translation unit.
+    name = "clang/lib/CodeGen/CGCall.cpp"
+    cgcall = load(name)
+    declaration = """namespace clang {
+namespace CodeGen {
+void computeSPIRKernelABIInfo(CodeGenModule &CGM, CGFunctionInfo &FI);
+}
+}
+
+"""
+    branch = """  if (CC == llvm::CallingConv::SPIR_KERNEL) {
+    // Force target independent argument handling for the host visible
+    // kernel functions.
+    computeSPIRKernelABIInfo(CGM, *FI);
+"""
+    include = '#include "llvm/Transforms/Utils/Local.h"\n'
+    for needle in (declaration, branch, include):
+        one(cgcall, needle, name)
+    cgcall = cgcall.replace(declaration, "", 1)
+    cgcall = cgcall.replace(
+        branch,
+        '  if (CC == llvm::CallingConv::SPIR_KERNEL) {\n'
+        '    llvm::report_fatal_error("SPIR kernels are unsupported in GDCC target-limited build");\n',
+        1)
+    changes[name] = cgcall.replace(
+        include, '#include "llvm/Support/ErrorHandling.h"\n' + include, 1)
+
     # LookupBuiltin drives lazy construction of a large RISCV intrinsic
     # definition database. Remove that independent pointer/vtable root, too:
     # no supported target can enable #pragma clang riscv intrinsic.
