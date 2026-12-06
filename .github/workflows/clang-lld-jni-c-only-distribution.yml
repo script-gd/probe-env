@@ -2,7 +2,9 @@ name: GDCC six-host C-only JNI and fat JAR comparison
 
 on:
   push:
-    branches: [probe-clang-jni-c-only-distribution]
+    branches:
+      - probe-clang-jni-c-only-distribution
+      - probe-clang-jni-c-only-windows-retry
     paths:
       - '.github/workflows/clang-lld-jni-c-only-distribution.yml'
       - 'probe-clang-jni/**'
@@ -20,9 +22,11 @@ concurrency:
 env:
   RESOURCE_RUN_ID: '46575266276'
   BASELINE_RUN_ID: '46584570464'
+  VALIDATED_UNIX_RUN_ID: '47625854569'
 
 jobs:
   linux:
+    if: ${{ github.ref_name != 'probe-clang-jni-c-only-windows-retry' }}
     name: Build C-only JNI from source (${{ matrix.host }}, Os + ThinLTO)
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 355
@@ -334,6 +338,7 @@ jobs:
           if-no-files-found: warn
 
   macos:
+    if: ${{ github.ref_name != 'probe-clang-jni-c-only-windows-retry' }}
     name: Build C-only JNI from source (${{ matrix.host }}, Os + ThinLTO)
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 355
@@ -464,6 +469,12 @@ jobs:
   package:
     name: Measure actual C-only all-in-one JAR against the untrimmed baseline
     needs: [linux, windows, macos]
+    if: >-
+      ${{ !cancelled() && needs.windows.result == 'success' &&
+          ((github.ref_name == 'probe-clang-jni-c-only-windows-retry' &&
+            needs.linux.result == 'skipped' && needs.macos.result == 'skipped') ||
+           (github.ref_name != 'probe-clang-jni-c-only-windows-retry' &&
+            needs.linux.result == 'success' && needs.macos.result == 'success')) }}
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
@@ -484,6 +495,28 @@ jobs:
           pattern: gdcc-c-only-validated-*
           path: incoming-native
           merge-multiple: false
+
+      - name: Download validated Linux payloads from the original C-only run
+        if: ${{ github.ref_name == 'probe-clang-jni-c-only-windows-retry' }}
+        uses: actions/download-artifact@v5
+        with:
+          pattern: gdcc-c-only-validated-linux-*
+          path: incoming-native
+          merge-multiple: false
+          github-token: ${{ github.token }}
+          repository: ${{ github.repository }}
+          run-id: ${{ env.VALIDATED_UNIX_RUN_ID }}
+
+      - name: Download validated macOS payloads from the original C-only run
+        if: ${{ github.ref_name == 'probe-clang-jni-c-only-windows-retry' }}
+        uses: actions/download-artifact@v5
+        with:
+          pattern: gdcc-c-only-validated-macos-*
+          path: incoming-native
+          merge-multiple: false
+          github-token: ${{ github.token }}
+          repository: ${{ github.repository }}
+          run-id: ${{ env.VALIDATED_UNIX_RUN_ID }}
 
       - name: Download the shared six-target resources used in the baseline
         uses: actions/download-artifact@v5
@@ -545,6 +578,10 @@ jobs:
         shell: bash
         run: |
           if [[ -f comparison/fat-jar-comparison.md ]]; then
+            if [[ "$GITHUB_REF_NAME" == probe-clang-jni-c-only-windows-retry ]]; then
+              printf '\nLinux and macOS payloads were validated in run %s. Windows payloads were built and validated in run %s.\n' \
+                "$VALIDATED_UNIX_RUN_ID" "$GITHUB_RUN_ID" >> comparison/fat-jar-comparison.md
+            fi
             cat comparison/fat-jar-comparison.md >> "$GITHUB_STEP_SUMMARY"
           fi
 

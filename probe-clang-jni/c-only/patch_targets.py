@@ -154,6 +154,51 @@ void computeSPIRKernelABIInfo(CodeGenModule &CGM, CGFunctionInfo &FI);
     changes[name] = cgcall.replace(
         include, '#include "llvm/Support/ErrorHandling.h"\n' + include, 1)
 
+    # Drop the two GPU-only OpenMP attribute loops before emitting ThinLTO
+    # bitcode. On COFF their references must be resolved even before unused
+    # sections are discarded, and the defining NVPTX and AMDGPU TUs are gone.
+    name = "clang/lib/CodeGen/CGOpenMPRuntime.cpp"
+    runtime = load(name)
+    gpu_attrs = (
+        """  for (auto *C : D.getClausesOfKind<OMPXAttributeClause>()) {
+    for (auto *A : C->getAttrs()) {
+      int32_t AttrMinThreadsVal = 1, AttrMaxThreadsVal = -1;
+      int32_t AttrMinBlocksVal = 1, AttrMaxBlocksVal = -1;
+      if (auto *Attr = dyn_cast<CUDALaunchBoundsAttr>(A))
+        CGM.handleCUDALaunchBoundsAttr(nullptr, Attr, &AttrMaxThreadsVal,
+                                       &AttrMinBlocksVal, &AttrMaxBlocksVal);
+      else if (auto *Attr = dyn_cast<AMDGPUFlatWorkGroupSizeAttr>(A))
+        CGM.handleAMDGPUFlatWorkGroupSizeAttr(
+            nullptr, Attr, /*ReqdWGS=*/nullptr, &AttrMinThreadsVal,
+            &AttrMaxThreadsVal);
+      else
+        continue;
+
+      Attrs.MinThreads = std::max(Attrs.MinThreads, AttrMinThreadsVal);
+      if (AttrMaxThreadsVal > 0)
+        MaxThreadsVal = MaxThreadsVal > 0
+                            ? std::min(MaxThreadsVal, AttrMaxThreadsVal)
+                            : AttrMaxThreadsVal;
+      Attrs.MinTeams = std::max(Attrs.MinTeams, AttrMinBlocksVal);
+      if (AttrMaxBlocksVal > 0)
+        MaxTeamsVal = MaxTeamsVal > 0 ? std::min(MaxTeamsVal, AttrMaxBlocksVal)
+                                      : AttrMaxBlocksVal;
+    }
+  }
+""",
+        """  for (auto *C : D.getClausesOfKind<OMPXAttributeClause>()) {
+    for (auto *A : C->getAttrs()) {
+      if (auto *Attr = dyn_cast<AMDGPUWavesPerEUAttr>(A))
+        CGM.handleAMDGPUWavesPerEUAttr(OutlinedFn, Attr);
+    }
+  }
+""",
+    )
+    for block in gpu_attrs:
+        one(runtime, "\n" + block, name)
+        runtime = runtime.replace("\n" + block, "", 1)
+    changes[name] = runtime
+
     # LookupBuiltin drives lazy construction of a large RISCV intrinsic
     # definition database. Remove that independent pointer/vtable root, too:
     # no supported target can enable #pragma clang riscv intrinsic.
