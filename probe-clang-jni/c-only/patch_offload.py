@@ -339,7 +339,7 @@ def apply(root: Path) -> dict:
     # not deleted; report their retained symbols in the actual link-map audit.
 
     for p, content in changes.items():
-        p.write_text(content, encoding="utf-8")
+        p.write_text(content, encoding="utf-8", newline="\n")
     result = {
         "language_flag_reads": dict(sorted(counts.items())),
         "language_flag_files": count_files,

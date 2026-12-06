@@ -1,0 +1,572 @@
+name: GDCC six-host C-only JNI and fat JAR comparison
+
+on:
+  push:
+    branches: [probe-clang-jni-c-only-distribution]
+    paths:
+      - '.github/workflows/clang-lld-jni-c-only-distribution.yml'
+      - 'probe-clang-jni/**'
+      - 'probe-zig-clang/**'
+  workflow_dispatch:
+
+permissions:
+  actions: read
+  contents: read
+
+concurrency:
+  group: clang-lld-jni-c-only-distribution-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  RESOURCE_RUN_ID: '46575266276'
+  BASELINE_RUN_ID: '46584570464'
+
+jobs:
+  linux:
+    name: Build C-only JNI from source (${{ matrix.host }}, Os + ThinLTO)
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 355
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - host: linux-x64
+            runner: ubuntu-24.04
+            architecture: x64
+          - host: linux-arm64
+            runner: ubuntu-24.04-arm
+            architecture: arm64
+    env:
+      LLVM_BIN: /usr/lib/llvm-20/bin
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.13'
+          architecture: ${{ matrix.architecture }}
+      - uses: actions/setup-java@v5
+        with:
+          java-version: '25'
+          distribution: temurin
+          architecture: ${{ matrix.architecture }}
+
+      - name: Prepare disk and native LLVM 20 bootstrap compiler
+        shell: bash
+        run: |
+          set -euxo pipefail
+          if [[ "${RUNNER_ENVIRONMENT:-}" == github-hosted ]]; then
+            # Ephemeral hosted image only; never touch the system compiler,
+            # JDK, Python, package manager or hostedtoolcache.
+            sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup /usr/local/share/boost
+          fi
+          curl -fsSL --retry 3 https://apt.llvm.org/llvm-snapshot.gpg.key |
+            sudo gpg --dearmor --yes -o /usr/share/keyrings/apt-llvm.gpg
+          echo 'deb [signed-by=/usr/share/keyrings/apt-llvm.gpg] https://apt.llvm.org/noble/ llvm-toolchain-noble-20 main' |
+            sudo tee /etc/apt/sources.list.d/llvm-20.list
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends clang-20 lld-20 llvm-20 cmake ninja-build binutils xz-utils
+          sudo apt-get clean
+          echo "$LLVM_BIN" >> "$GITHUB_PATH"
+          "$LLVM_BIN/clang" --version
+          "$LLVM_BIN/ld.lld" --version
+          java -version
+          df -h "$GITHUB_WORKSPACE"
+          free -h
+
+      - name: Build and stage the stripped C-only native library
+        timeout-minutes: 330
+        shell: bash
+        env:
+          HOST: ${{ matrix.host }}
+        run: |
+          set -euxo pipefail
+          JOBS="$(python - <<'PY'
+          import os
+          from pathlib import Path
+          kib = int(next(x.split()[1] for x in Path("/proc/meminfo").read_text().splitlines() if x.startswith("MemTotal:")))
+          print(max(1, min(4, len(os.sched_getaffinity(0)), kib // (3 * 1024 * 1024))))
+          PY
+          )"
+          time python -u probe-clang-jni/build_distribution_native.py \
+            --host "$HOST" --llvm-bin "$LLVM_BIN" --work dist-build \
+            --stage "dist-native/$HOST" --jobs "$JOBS" \
+            --c-only-feature bytecode --c-only-feature targets --c-only-feature objc --c-only-feature offload --c-only-feature parallel --c-only-feature cxx \
+            2>&1 | tee distribution-build.log
+          test -s "dist-native/$HOST/libgdcc_jni_probe.so"
+          test -s "dist-native/$HOST/metadata.json"
+          df -h "$GITHUB_WORKSPACE"
+
+      # Retain the built library for diagnosis if either validation suite fails.
+      - name: Preserve source-built native before validation
+        uses: actions/upload-artifact@v6
+        with:
+          name: gdcc-c-only-unvalidated-${{ matrix.host }}
+          path: dist-native/${{ matrix.host }}/
+          if-no-files-found: error
+          compression-level: 6
+
+      - name: Install pinned reference tools for actual JNI validation
+        shell: bash
+        run: |
+          set -euxo pipefail
+          python probe-zig-clang/setup_matrix_tools.py \
+            --host "${{ matrix.host }}" --llvm-bin "$LLVM_BIN" \
+            --work matrix-tools --out matrix-tools.json
+
+      - name: Validate C17, C23, Darwin C extensions and rejected modes
+        shell: bash
+        run: |
+          set -euxo pipefail
+          ulimit -c 0
+          clang="$(python -c 'import json; print(json.load(open("matrix-tools.json"))["clang"])')"
+          python -u probe-clang-jni/c-only/test_features.py \
+            --native-lib "dist-native/${{ matrix.host }}/libgdcc_jni_probe.so" \
+            --clang "$clang" --out c-only-feature-validation \
+            2>&1 | tee c-only-feature-validation.log
+
+      - name: Validate native JNI on all six GDCC targets and fatal recovery
+        shell: bash
+        run: |
+          set -euxo pipefail
+          ulimit -c 0
+          python -u probe-clang-jni/run_jni_probe.py \
+            --native-lib "dist-native/${{ matrix.host }}/libgdcc_jni_probe.so" \
+            --tools matrix-tools.json --out distribution-validation \
+            --require-signal-clean --jit --repeat 3 \
+            2>&1 | tee distribution-validation.log
+
+      - name: Upload the validated C-only native payload
+        uses: actions/upload-artifact@v6
+        with:
+          name: gdcc-c-only-validated-${{ matrix.host }}
+          path: dist-native/${{ matrix.host }}/
+          if-no-files-found: error
+          compression-level: 6
+
+      - name: Upload build and validation evidence
+        if: always()
+        continue-on-error: true
+        uses: actions/upload-artifact@v6
+        with:
+          name: gdcc-c-only-distribution-evidence-${{ matrix.host }}
+          path: |
+            dist-native/${{ matrix.host }}/metadata.json
+            dist-build/metadata.json
+            dist-build/c-only-patch-report.json
+            dist-build/build/CMakeCache.txt
+            dist-build/build/CMakeFiles/CMakeConfigureLog.yaml
+            dist-build/build/compile_commands.json
+            bootstrap-*.log
+            windows-bootstrap.json
+            distribution-*.log
+            c-only-feature-validation.log
+            c-only-feature-validation/*.json
+            c-only-feature-validation/*.tsv
+            c-only-feature-validation/*.log
+            matrix-tools.json
+            distribution-validation/**/*.json
+            distribution-validation/**/*.log
+            distribution-validation/**/*.txt
+            distribution-validation/**/protocol.tsv
+            hs_err_pid*.log
+            distribution-validation/**/hs_err_pid*.log
+          if-no-files-found: warn
+
+  windows:
+    name: Build C-only JNI from source (${{ matrix.host }}, Os + ThinLTO)
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 355
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - host: windows-x64
+            runner: windows-2025
+            architecture: x64
+            msvc_arch: x64
+            jdk: temurin
+          - host: windows-arm64
+            runner: windows-11-arm
+            architecture: arm64
+            msvc_arch: arm64
+            jdk: zulu
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.13'
+          architecture: ${{ matrix.architecture }}
+      - uses: actions/setup-java@v5
+        with:
+          java-version: '25'
+          distribution: ${{ matrix.jdk }}
+          architecture: ${{ matrix.architecture }}
+      - uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: ${{ matrix.msvc_arch }}
+
+      # Current VS STL needs Clang >=22. The bootstrap compiler/linker is
+      # LLVM 22.1.8; actual JNI source and reference tools are still 20.1.8.
+      - name: Install native LLVM bootstrap compiler and linker
+        run: |
+          python -u probe-clang-jni/distribution-native/setup_windows.py --host '${{ matrix.host }}' --work llvm-build-toolchain --out windows-bootstrap.json 2>&1 | Tee-Object -FilePath distribution-bootstrap.log
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Build and stage the stripped C-only native library
+        timeout-minutes: 330
+        env:
+          HOST: ${{ matrix.host }}
+        run: |
+          if (!$env:LLVM_BUILD_BIN) { throw 'Expected native bootstrap tool bin' }
+          # Bound memory consumption on standard hosted runners.
+          $ram = (Get-CimInstance Win32_ComputerSystem).TotalPhysicalMemory
+          $jobs = [Math]::Max(1, [Math]::Min(4, [Math]::Min([Environment]::ProcessorCount, [Math]::Floor($ram / 3GB))))
+          $featureArgs = @('--c-only-feature', 'bytecode', '--c-only-feature', 'targets', '--c-only-feature', 'objc', '--c-only-feature', 'offload', '--c-only-feature', 'parallel', '--c-only-feature', 'cxx')
+          python -u probe-clang-jni/build_distribution_native.py --host "$env:HOST" --llvm-bin "$env:LLVM_BUILD_BIN" --work dist-build --stage "dist-native/$env:HOST" --jobs "$jobs" @featureArgs 2>&1 | Tee-Object -FilePath distribution-build.log
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if (!(Test-Path "dist-native/$env:HOST/gdcc_jni_probe.dll")) { throw 'Missing native DLL' }
+          if (!(Test-Path "dist-native/$env:HOST/metadata.json")) { throw 'Missing build metadata' }
+
+      # Retain the built library for diagnosis if either validation suite fails.
+      - name: Preserve source-built native before validation
+        uses: actions/upload-artifact@v6
+        with:
+          name: gdcc-c-only-unvalidated-${{ matrix.host }}
+          path: dist-native/${{ matrix.host }}/
+          if-no-files-found: error
+          compression-level: 6
+
+      - name: Install separate LLVM 20 reference and pinned Zig
+        run: |
+          python probe-zig-clang/setup_matrix_tools.py --host '${{ matrix.host }}' --work matrix-tools --out matrix-tools.json 2>&1 | Tee-Object -FilePath distribution-tools.log
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Validate C17, C23, Darwin C extensions and rejected modes
+        run: |
+          $clang = (Get-Content 'matrix-tools.json' -Raw | ConvertFrom-Json).clang
+          python -u probe-clang-jni/c-only/test_features.py --native-lib 'dist-native/${{ matrix.host }}/gdcc_jni_probe.dll' --clang "$clang" --out c-only-feature-validation 2>&1 | Tee-Object -FilePath c-only-feature-validation.log
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Validate native JNI on all six GDCC targets and fatal recovery
+        run: |
+          python -u probe-clang-jni/run_jni_probe.py --native-lib 'dist-native/${{ matrix.host }}/gdcc_jni_probe.dll' --tools matrix-tools.json --out distribution-validation --require-signal-clean --jit --repeat 3 2>&1 | Tee-Object -FilePath distribution-validation.log
+          $validationExit = $LASTEXITCODE
+          if ($validationExit -ne 0) {
+            Write-Output "::error::Native JNI validation exit $validationExit"
+            if (Test-Path 'distribution-validation/jni-probe-summary.json') {
+              $result = Get-Content 'distribution-validation/jni-probe-summary.json' -Raw | ConvertFrom-Json
+              foreach ($target in $result.targets) {
+                if ($target.status -ne 'passed') {
+                  Write-Output "::error::Target validation: $($target.target_id) / $($target.status) / stage=$($target.stage) / $($target.error)"
+                }
+              }
+              foreach ($field in 'normal_jvm','fatal-jvm','exit-jvm','lld-fatal-jvm') {
+                $case = $result.$field
+                if ($case -and ($case.passed -ne $true)) {
+                  Write-Output "::error::JNI stress/recovery: $field failed (exit=$($case.exit_code), handlersEqual=$($case.signal_snapshots_equal), missing=$($case.missing_results -join ','), signalWarnings=$($case.signal_handler_warnings -join ','), jniWarnings=$($case.jni_warnings_detected))"
+                }
+              }
+              if ($result.native_godot.status -ne 'passed') {
+                Write-Output "::error::Native Godot: $($result.native_godot.status) / $($result.native_godot.exit_code) / $($result.native_godot.error)"
+              }
+            } else {
+              Write-Output "::error::JNI probe ended before writing jni-probe-summary.json"
+              Get-Content 'distribution-validation.log' -Tail 20
+            }
+            foreach ($phase in 'fatal-jvm','exit-jvm','lld-fatal-jvm') {
+              $phaseLog = "distribution-validation/$phase/java.log"
+              if (Test-Path $phaseLog) {
+                $tail = @(Get-Content $phaseLog -Tail 35)
+                Write-Output "=== $phaseLog (tail) ==="
+                $tail | ForEach-Object { Write-Output $_ }
+                if ($tail.Count -gt 0) {
+                  $message = ($tail -join ' | ').Replace('%','%25').Replace("`r",'%0D').Replace("`n",'%0A')
+                  if ($message.Length -gt 2400) { $message = $message.Substring(0,2400) + ' ...' }
+                  Write-Output "::error::$phase java.log: $message"
+                } else {
+                  Write-Output "::warning::$phase java.log exists but is empty"
+                }
+              } else {
+                Write-Output "::warning::Missing $phaseLog"
+              }
+            }
+            exit $validationExit
+          }
+
+      - name: Upload the validated C-only native payload
+        uses: actions/upload-artifact@v6
+        with:
+          name: gdcc-c-only-validated-${{ matrix.host }}
+          path: dist-native/${{ matrix.host }}/
+          if-no-files-found: error
+          compression-level: 6
+
+      - name: Upload build and validation evidence
+        if: always()
+        continue-on-error: true
+        uses: actions/upload-artifact@v6
+        with:
+          name: gdcc-c-only-distribution-evidence-${{ matrix.host }}
+          path: |
+            dist-native/${{ matrix.host }}/metadata.json
+            dist-build/metadata.json
+            dist-build/c-only-patch-report.json
+            dist-build/build/CMakeCache.txt
+            dist-build/build/CMakeFiles/CMakeConfigureLog.yaml
+            dist-build/build/compile_commands.json
+            bootstrap-*.log
+            windows-bootstrap.json
+            distribution-*.log
+            c-only-feature-validation.log
+            c-only-feature-validation/*.json
+            c-only-feature-validation/*.tsv
+            c-only-feature-validation/*.log
+            matrix-tools.json
+            distribution-validation/**/*.json
+            distribution-validation/**/*.log
+            distribution-validation/**/*.txt
+            distribution-validation/**/protocol.tsv
+            hs_err_pid*.log
+            distribution-validation/**/hs_err_pid*.log
+          if-no-files-found: warn
+
+  macos:
+    name: Build C-only JNI from source (${{ matrix.host }}, Os + ThinLTO)
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 355
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - host: macos-x64
+            runner: macos-15-intel
+            architecture: x64
+          - host: macos-arm64
+            runner: macos-15
+            architecture: arm64
+    env:
+      MACOSX_DEPLOYMENT_TARGET: '11.0'
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-java@v5
+        with:
+          java-version: '25'
+          distribution: temurin
+          architecture: ${{ matrix.architecture }}
+
+      - name: Install native LLVM bootstrap tools on Darwin
+        uses: mamba-org/setup-micromamba@v3
+        with:
+          environment-name: gdcc-distribution-llvm20
+          create-args: >-
+            clang=20.1.8=default_*
+            clangxx=20.1.8=default_*
+            clangdev=20.1.8=default_*
+            llvmdev=20.1.8
+            llvm-tools=20.1.8
+            lld=20.1.8
+            cmake
+            ninja
+            python=3.13
+          init-shell: none
+          cache-environment: false
+
+      - name: Build and stage the stripped C-only native library
+        timeout-minutes: 330
+        shell: micromamba-shell {0}
+        run: |
+          set -euxo pipefail
+          bash probe-clang-jni/distribution-native/setup_macos.sh '${{ matrix.host }}' \
+            --c-only-feature bytecode --c-only-feature targets --c-only-feature objc --c-only-feature offload --c-only-feature parallel --c-only-feature cxx \
+            2>&1 | tee distribution-build.log
+          test -s "dist-native/${{ matrix.host }}/libgdcc_jni_probe.dylib"
+          test -s "dist-native/${{ matrix.host }}/metadata.json"
+
+      # Retain the built library for diagnosis if either validation suite fails.
+      - name: Preserve source-built native before validation
+        uses: actions/upload-artifact@v6
+        with:
+          name: gdcc-c-only-unvalidated-${{ matrix.host }}
+          path: dist-native/${{ matrix.host }}/
+          if-no-files-found: error
+          compression-level: 6
+
+      - name: Verify reference tools and install pinned Zig
+        shell: micromamba-shell {0}
+        run: |
+          set -euxo pipefail
+          python probe-zig-clang/setup_matrix_tools.py \
+            --host '${{ matrix.host }}' --llvm-bin "$CONDA_PREFIX/bin" \
+            --work matrix-tools --out matrix-tools.json
+
+      - name: Validate C17, C23, Darwin C extensions and rejected modes
+        shell: micromamba-shell {0}
+        run: |
+          set -euxo pipefail
+          ulimit -c 0
+          clang="$(python -c 'import json; print(json.load(open("matrix-tools.json"))["clang"])')"
+          python -u probe-clang-jni/c-only/test_features.py \
+            --native-lib "dist-native/${{ matrix.host }}/libgdcc_jni_probe.dylib" \
+            --clang "$clang" --out c-only-feature-validation \
+            2>&1 | tee c-only-feature-validation.log
+
+      - name: Validate native JNI on all six GDCC targets and fatal recovery
+        shell: micromamba-shell {0}
+        run: |
+          set -euxo pipefail
+          ulimit -c 0
+          python -u probe-clang-jni/run_jni_probe.py \
+            --native-lib "dist-native/${{ matrix.host }}/libgdcc_jni_probe.dylib" \
+            --tools matrix-tools.json --out distribution-validation \
+            --require-signal-clean --jit --repeat 3 \
+            2>&1 | tee distribution-validation.log
+
+      - name: Upload the validated C-only native payload
+        uses: actions/upload-artifact@v6
+        with:
+          name: gdcc-c-only-validated-${{ matrix.host }}
+          path: dist-native/${{ matrix.host }}/
+          if-no-files-found: error
+          compression-level: 6
+
+      - name: Upload build and validation evidence
+        if: always()
+        continue-on-error: true
+        uses: actions/upload-artifact@v6
+        with:
+          name: gdcc-c-only-distribution-evidence-${{ matrix.host }}
+          path: |
+            dist-native/${{ matrix.host }}/metadata.json
+            dist-build/metadata.json
+            dist-build/c-only-patch-report.json
+            dist-build/build/CMakeCache.txt
+            dist-build/build/CMakeFiles/CMakeConfigureLog.yaml
+            dist-build/build/compile_commands.json
+            bootstrap-*.log
+            windows-bootstrap.json
+            distribution-*.log
+            c-only-feature-validation.log
+            c-only-feature-validation/*.json
+            c-only-feature-validation/*.tsv
+            c-only-feature-validation/*.log
+            matrix-tools.json
+            distribution-validation/**/*.json
+            distribution-validation/**/*.log
+            distribution-validation/**/*.txt
+            distribution-validation/**/protocol.tsv
+            hs_err_pid*.log
+            distribution-validation/**/hs_err_pid*.log
+          if-no-files-found: warn
+
+  package:
+    name: Measure actual C-only all-in-one JAR against the untrimmed baseline
+    needs: [linux, windows, macos]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.13'
+          architecture: x64
+      - uses: actions/setup-java@v5
+        with:
+          java-version: '25'
+          distribution: temurin
+          architecture: x64
+
+      - name: Download validated native payloads from this run
+        uses: actions/download-artifact@v5
+        with:
+          pattern: gdcc-c-only-validated-*
+          path: incoming-native
+          merge-multiple: false
+
+      - name: Download the shared six-target resources used in the baseline
+        uses: actions/download-artifact@v5
+        with:
+          name: gdcc-distribution-cross-resources
+          path: incoming-resources
+          github-token: ${{ github.token }}
+          repository: ${{ github.repository }}
+          run-id: ${{ env.RESOURCE_RUN_ID }}
+
+      - name: Download the untrimmed JAR size and checksum report
+        uses: actions/download-artifact@v5
+        with:
+          name: gdcc-distribution-jar-size-report
+          path: baseline
+          github-token: ${{ github.token }}
+          repository: ${{ github.repository }}
+          run-id: ${{ env.BASELINE_RUN_ID }}
+
+      - name: Package and compare the actual archives
+        shell: bash
+        run: |
+          set -euxo pipefail
+          python - <<'PY'
+          from pathlib import Path
+          import shutil
+
+          hosts = ("linux-x64", "linux-arm64", "windows-x64", "windows-arm64", "macos-x64", "macos-arm64")
+          incoming = Path("incoming-native")
+          expected = {"gdcc-c-only-validated-" + host for host in hosts}
+          actual = {p.name for p in incoming.iterdir()}
+          if actual != expected:
+              raise RuntimeError(f"Expected the six validated payloads, got {sorted(actual)}")
+          native = Path("dist-native")
+          native.mkdir()
+          for host in hosts:
+              shutil.move(incoming / ("gdcc-c-only-validated-" + host), native / host)
+          PY
+          python -u probe-clang-jni/package_distribution_jars.py \
+            --native-root dist-native --resource-zip incoming-resources/bundles/resources-shared.zip \
+            --license probe-clang-jni/distribution-native/licenses --out dist-jars \
+            2>&1 | tee distribution-jars.log
+          python -u probe-clang-jni/c-only/compare_distribution.py \
+            --baseline baseline/dist-jars/summary.json --distribution dist-jars \
+            --native-root dist-native --out comparison \
+            2>&1 | tee distribution-comparison.log
+
+      - name: Smoke-test the fat JAR loader and bundled resource linkage
+        shell: bash
+        run: |
+          set -euxo pipefail
+          java --enable-native-access=ALL-UNNAMED \
+            -jar dist-jars/gdcc-clang-os-thinlto-all.jar smoke \
+            2>&1 | tee distribution-jar-smoke.log
+          grep -q JAR_SMOKE_OK distribution-jar-smoke.log
+
+      - name: Publish the exact byte comparison
+        if: always()
+        shell: bash
+        run: |
+          if [[ -f comparison/fat-jar-comparison.md ]]; then
+            cat comparison/fat-jar-comparison.md >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - name: Upload the fat JAR size comparison and package evidence
+        if: always()
+        uses: actions/upload-artifact@v6
+        with:
+          name: gdcc-c-only-fat-jar-size-comparison
+          path: |
+            comparison/fat-jar-comparison.*
+            dist-jars/summary.json
+            dist-jars/SHA256SUMS
+            dist-native/*/metadata.json
+            baseline/dist-jars/summary.json
+            incoming-resources/**/resource-summary.json
+            distribution-*.log
+          if-no-files-found: warn
+
+      - name: Upload the verified C-only all-in-one fat JAR
+        uses: actions/upload-artifact@v6
+        with:
+          name: gdcc-clang-c-only-os-thinlto-all-jar
+          path: dist-jars/gdcc-clang-os-thinlto-all.jar
+          if-no-files-found: error
+          compression-level: 0

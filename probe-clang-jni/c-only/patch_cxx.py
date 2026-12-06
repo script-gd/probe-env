@@ -224,7 +224,7 @@ PARSER_INIT_REPLACEMENT='''  if (getLangOpts().gdccCxxDisabled()) {
 
 def apply(root:Path, *, dry_run:bool=False):
     root=Path(root)
-    ver=(root/'cmake/Modules/LLVMVersion.cmake').read_text()
+    ver=(root/'cmake/Modules/LLVMVersion.cmake').read_text(encoding="utf-8")
     for field,value in [('MAJOR',20),('MINOR',1),('PATCH',8)]:
         if f'set(LLVM_VERSION_{field} {value})' not in ver:
             raise ValueError('patch_cxx requires pinned LLVM 20.1.8')
@@ -237,10 +237,10 @@ def apply(root:Path, *, dry_run:bool=False):
 
     def get(rel):
         p=source/rel
-        return changes.get(p,p.read_text())
+        return changes.get(p,p.read_text(encoding="utf-8"))
     def put(rel,text):
         p=source/rel
-        if text != p.read_text(): changes[p]=text
+        if text != p.read_text(encoding="utf-8"): changes[p]=text
 
     lang='include/clang/Basic/LangOptions.h'
     put(lang,inject_helper(get(lang),HELPER,'  // Define simple language options (with no accessors).\n'))
@@ -286,7 +286,7 @@ def apply(root:Path, *, dry_run:bool=False):
             relative=p.relative_to(source/'lib').as_posix()
             if relative in EXCLUDE:
                 continue
-            old=changes.get(p,p.read_text())
+            old=changes.get(p,p.read_text(encoding="utf-8"))
             # Cheap skip avoids lexing many irrelevant units.
             if not any(f in old for f in FIELDS):
                 continue
@@ -306,7 +306,7 @@ def apply(root:Path, *, dry_run:bool=False):
         raise ValueError(f'unexpectedly low specialization count: {counts}')
     if not dry_run:
         for p,text in changes.items():
-            p.write_text(text)
+            p.write_text(text, encoding="utf-8", newline="\n")
     return {
         'name':'C++ frontend specialization',
         'llvm_version':'20.1.8',
@@ -328,7 +328,7 @@ def main():
     args=arg.parse_args()
     result=apply(args.source,dry_run=args.dry_run)
     out=json.dumps(result,indent=2)+'\n'
-    if args.json: args.json.write_text(out)
+    if args.json: args.json.write_text(out, encoding="utf-8", newline="\n")
     print(out)
 if __name__=='__main__':
     main()

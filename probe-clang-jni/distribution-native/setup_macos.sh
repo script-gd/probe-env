@@ -5,7 +5,8 @@
 # Conda development archives or dylibs. Verify the toolchain before spending
 # an hour compiling the new compiler.
 set -euo pipefail
-host="${1:?usage: setup_macos.sh macos-x64|macos-arm64}"
+host="${1:?usage: setup_macos.sh macos-x64|macos-arm64 [build options]}"
+shift
 case "$host" in
   macos-x64) expected=x86_64 ;;
   macos-arm64) expected=arm64 ;;
@@ -109,7 +110,7 @@ PY
 echo "Build $host with $jobs compile jobs"
 python -u probe-clang-jni/build_distribution_native.py \
     --host "$host" --llvm-bin "$llvm_bin" --work dist-build \
-    --jobs "$jobs" --stage "dist-native/$host"
+    --jobs "$jobs" --stage "dist-native/$host" "$@"
 library="dist-native/$host/libgdcc_jni_probe.dylib"
 test -s "$library"
 test "$(lipo -archs "$library")" = "$expected"

@@ -286,7 +286,8 @@ def dependency_audit(library: Path, host: str, toolbin: Path) -> dict:
             "only_system_dependencies": True}
 
 
-def clang_settings(host: str, toolbin: Path, jobs: int, thin_jobs: int) -> tuple[list[str], dict]:
+def clang_settings(host: str, toolbin: Path, jobs: int, thin_jobs: int,
+                   c_only: bool = False) -> tuple[list[str], dict]:
     os_name, arch = host.split("-")
     win, mac = os_name == "windows", os_name == "macos"
     suffix = ".exe" if win else ""
@@ -311,12 +312,16 @@ def clang_settings(host: str, toolbin: Path, jobs: int, thin_jobs: int) -> tuple
         f"-DCMAKE_LINKER={linker}", f"-DCMAKE_AR={ar}", f"-DCMAKE_NM={nm}",
         "-DCMAKE_EXPORT_COMPILE_COMMANDS=ON",
     ]
+    embedded_flags = "-DLLVM_GDCC_EMBEDDED=1"
+    if c_only:
+        embedded_flags += " -DGDCC_CLANG_C_ONLY=1"
+        flags.append("-DGDCC_CLANG_C_ONLY=ON")
     opt = "/clang:-Os /DNDEBUG" if win else "-Os -DNDEBUG"
     flags += [f"-DCMAKE_C_FLAGS_RELEASE={opt}", f"-DCMAKE_CXX_FLAGS_RELEASE={opt}"]
     if win:
         flags += [
-            "-DCMAKE_C_FLAGS=-DLLVM_GDCC_EMBEDDED=1",
-            "-DCMAKE_CXX_FLAGS=-DLLVM_GDCC_EMBEDDED=1",
+            f"-DCMAKE_C_FLAGS={embedded_flags}",
+            f"-DCMAKE_CXX_FLAGS={embedded_flags}",
             "-DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreaded",
             "-DCMAKE_POLICY_DEFAULT_CMP0091=NEW",
             "-DLLVM_ENABLE_PDB=OFF",
@@ -327,7 +332,7 @@ def clang_settings(host: str, toolbin: Path, jobs: int, thin_jobs: int) -> tuple
         # pass GNU driver's -fuse-ld to lld-link; don't set it here.
     else:
         flags += [f"-DCMAKE_RANLIB={ranlib}", "-DLLVM_USE_LINKER=lld"]
-        c_flags = "-DLLVM_GDCC_EMBEDDED=1"
+        c_flags = embedded_flags
         cxx_flags = c_flags
         # CMake project() tests compiler before LLVM_USE_LINKER applies.
         link_flags = (f"-fuse-ld={linker} -Wl,--thinlto-jobs={thin_jobs} "
@@ -378,13 +383,11 @@ def main() -> None:
     ap.add_argument("--cmake-arg", action="append", default=[])
     ap.add_argument("--c-only-feature", action="append", default=[],
                     choices=("bytecode", "targets", "offload", "parallel", "objc", "cxx"),
-                    help="Apply a real source ablation; may repeat. Experimental Linux x64 only.")
+                    help="Apply a C-only source ablation. May be specified multiple times.")
     ap.add_argument("--c-only-preflight", action="store_true",
                     help="Compile modified source objects before the complete native target.")
     args = ap.parse_args()
     host_check(args.host)
-    if args.c_only_feature and args.host != "linux-x64":
-        ap.error("C-only source ablations are initially limited to Linux x64")
     if args.c_only_preflight and not args.c_only_feature:
         ap.error("preflight requires --c-only-feature")
     if args.jobs < 1 or args.thinlto_jobs < 1:
@@ -411,7 +414,9 @@ def main() -> None:
     save(metadata_path, metadata)
     start = time.monotonic()
     try:
-        tool_flags, compiler_info = clang_settings(args.host, toolbin, args.jobs, args.thinlto_jobs)
+        tool_flags, compiler_info = clang_settings(
+            args.host, toolbin, args.jobs, args.thinlto_jobs,
+            c_only=bool(args.c_only_feature))
         metadata["bootstrap"] = compiler_info
         source, source_record = fetch_source_native(work, win)
         if win:
@@ -434,9 +439,6 @@ def main() -> None:
             metadata.update(c_only_features=patch_report["features"],
                             c_only_changed_files=patch_report["changed_files_total"])
             save(metadata_path, metadata)
-            tool_flags += ["-DGDCC_CLANG_C_ONLY=ON",
-                           "-DCMAKE_C_FLAGS=-DLLVM_GDCC_EMBEDDED=1 -DGDCC_CLANG_C_ONLY=1",
-                           "-DCMAKE_CXX_FLAGS=-DLLVM_GDCC_EMBEDDED=1 -DGDCC_CLANG_C_ONLY=1"]
         cmake = ["cmake", "-S", source / "llvm", "-B", build, "-G", "Ninja",
                  "-DCMAKE_BUILD_TYPE=Release", *tool_flags,
                  "-DLLVM_ENABLE_PROJECTS=clang;lld",

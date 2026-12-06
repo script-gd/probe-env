@@ -208,7 +208,7 @@ clang_tablegen(Opcodes.inc
             raise RuntimeError(f"bytecode VM dispatch still present in {path}")
 
     for path, content in pending.items():
-        (root / path).write_text(content, encoding="utf-8")
+        (root / path).write_text(content, encoding="utf-8", newline="\n")
     return {
         "patched_paths": sorted(pending),
         "removed_translation_units": [f"clang/lib/AST/ByteCode/{n}.cpp" for n in vm_only],
