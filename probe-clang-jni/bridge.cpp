@@ -248,14 +248,10 @@ Result runNative(int op, const std::vector<std::string> &args) {
         {
             llvm::CrashRecoveryContext crc;
             crc.DumpStackAndCleanupOnFailure = false;
-#if defined(_WIN32) && (defined(_M_ARM64) || defined(__aarch64__))
-            // Windows ARM64 CRT longjmp unwinds native frames. Keep the
-            // C++ exception handlers outside the explicit recovery point:
-            // the observed clang-cl + ThinLTO failure is consistent with
-            // unwinding across the former catch scope inside the callback;
-            // the nested LLD CRC (no bridge catch in between) passed.
-            // All explicit exits still use the real LLVM fatal/Process::Exit
-            // paths; the strict return/poison/signal tests are unchanged.
+#ifdef _WIN32
+            // The Windows CRT unwinds native frames during longjmp. Keep
+            // C++ exception handlers outside the recovery callback and give
+            // the explicit LLVM fatal and exit probes their own callback.
             bool returned = true;
             try {
                 if (op == 2 || op == 3) {
@@ -301,7 +297,7 @@ Result runNative(int op, const std::vector<std::string> &args) {
                     } else {
                         llvm::sys::Process::Exit(72);
                     }
-#if defined(_WIN32) && (defined(_M_ARM64) || defined(__aarch64__))
+#ifdef _WIN32
                     });
                 }
             } catch (const std::exception &e) {

@@ -5,6 +5,7 @@ on:
     branches:
       - probe-clang-jni-c-only-distribution
       - probe-clang-jni-c-only-windows-retry
+      - probe-clang-jni-c-only-windows-x64-retry
     paths:
       - '.github/workflows/clang-lld-jni-c-only-distribution.yml'
       - 'probe-clang-jni/**'
@@ -23,10 +24,11 @@ env:
   RESOURCE_RUN_ID: '46575266276'
   BASELINE_RUN_ID: '46584570464'
   VALIDATED_UNIX_RUN_ID: '47625854569'
+  VALIDATED_WINDOWS_ARM64_RUN_ID: '47662046404'
 
 jobs:
   linux:
-    if: ${{ github.ref_name != 'probe-clang-jni-c-only-windows-retry' }}
+    if: ${{ github.ref_name != 'probe-clang-jni-c-only-windows-retry' && github.ref_name != 'probe-clang-jni-c-only-windows-x64-retry' }}
     name: Build C-only JNI from source (${{ matrix.host }}, Os + ThinLTO)
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 355
@@ -183,17 +185,11 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - host: windows-x64
-            runner: windows-2025
-            architecture: x64
-            msvc_arch: x64
-            jdk: temurin
-          - host: windows-arm64
-            runner: windows-11-arm
-            architecture: arm64
-            msvc_arch: arm64
-            jdk: zulu
+        include: >-
+          ${{ fromJSON(format('[{0}{1}]',
+            '{"host":"windows-x64","runner":"windows-2025","architecture":"x64","msvc_arch":"x64","jdk":"temurin"}',
+            github.ref_name != 'probe-clang-jni-c-only-windows-x64-retry' &&
+            ',{"host":"windows-arm64","runner":"windows-11-arm","architecture":"arm64","msvc_arch":"arm64","jdk":"zulu"}' || '')) }}
     defaults:
       run:
         shell: pwsh
@@ -338,7 +334,7 @@ jobs:
           if-no-files-found: warn
 
   macos:
-    if: ${{ github.ref_name != 'probe-clang-jni-c-only-windows-retry' }}
+    if: ${{ github.ref_name != 'probe-clang-jni-c-only-windows-retry' && github.ref_name != 'probe-clang-jni-c-only-windows-x64-retry' }}
     name: Build C-only JNI from source (${{ matrix.host }}, Os + ThinLTO)
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 355
@@ -471,12 +467,15 @@ jobs:
     needs: [linux, windows, macos]
     if: >-
       ${{ !cancelled() && needs.windows.result == 'success' &&
-          ((github.ref_name == 'probe-clang-jni-c-only-windows-retry' &&
-            needs.linux.result == 'skipped' && needs.macos.result == 'skipped') ||
-           (github.ref_name != 'probe-clang-jni-c-only-windows-retry' &&
-            needs.linux.result == 'success' && needs.macos.result == 'success')) }}
+          needs.linux.result == ((github.ref_name == 'probe-clang-jni-c-only-windows-retry' ||
+                                  github.ref_name == 'probe-clang-jni-c-only-windows-x64-retry') &&
+                                 'skipped' || 'success') &&
+          needs.macos.result == needs.linux.result }}
     runs-on: ubuntu-24.04
     timeout-minutes: 30
+    env:
+      REUSE_UNIX: ${{ needs.linux.result == 'skipped' && needs.macos.result == 'skipped' }}
+      REUSE_WINDOWS_ARM64: ${{ github.ref_name == 'probe-clang-jni-c-only-windows-x64-retry' }}
     steps:
       - uses: actions/checkout@v5
       - uses: actions/setup-python@v6
@@ -490,14 +489,22 @@ jobs:
           architecture: x64
 
       - name: Download validated native payloads from this run
+        if: ${{ github.ref_name != 'probe-clang-jni-c-only-windows-x64-retry' }}
         uses: actions/download-artifact@v5
         with:
           pattern: gdcc-c-only-validated-*
           path: incoming-native
           merge-multiple: false
 
+      - name: Download the validated Windows x64 payload from this run
+        if: ${{ github.ref_name == 'probe-clang-jni-c-only-windows-x64-retry' }}
+        uses: actions/download-artifact@v5
+        with:
+          name: gdcc-c-only-validated-windows-x64
+          path: incoming-native/gdcc-c-only-validated-windows-x64
+
       - name: Download validated Linux payloads from the original C-only run
-        if: ${{ github.ref_name == 'probe-clang-jni-c-only-windows-retry' }}
+        if: ${{ needs.linux.result == 'skipped' }}
         uses: actions/download-artifact@v5
         with:
           pattern: gdcc-c-only-validated-linux-*
@@ -508,7 +515,7 @@ jobs:
           run-id: ${{ env.VALIDATED_UNIX_RUN_ID }}
 
       - name: Download validated macOS payloads from the original C-only run
-        if: ${{ github.ref_name == 'probe-clang-jni-c-only-windows-retry' }}
+        if: ${{ needs.macos.result == 'skipped' }}
         uses: actions/download-artifact@v5
         with:
           pattern: gdcc-c-only-validated-macos-*
@@ -517,6 +524,16 @@ jobs:
           github-token: ${{ github.token }}
           repository: ${{ github.repository }}
           run-id: ${{ env.VALIDATED_UNIX_RUN_ID }}
+
+      - name: Download the validated Windows ARM64 payload from the Windows rebuild
+        if: ${{ github.ref_name == 'probe-clang-jni-c-only-windows-x64-retry' }}
+        uses: actions/download-artifact@v5
+        with:
+          name: gdcc-c-only-validated-windows-arm64
+          path: incoming-native/gdcc-c-only-validated-windows-arm64
+          github-token: ${{ github.token }}
+          repository: ${{ github.repository }}
+          run-id: ${{ env.VALIDATED_WINDOWS_ARM64_RUN_ID }}
 
       - name: Download the shared six-target resources used in the baseline
         uses: actions/download-artifact@v5
@@ -541,6 +558,8 @@ jobs:
         run: |
           set -euxo pipefail
           python - <<'PY'
+          import json
+          import os
           from pathlib import Path
           import shutil
 
@@ -548,12 +567,31 @@ jobs:
           incoming = Path("incoming-native")
           expected = {"gdcc-c-only-validated-" + host for host in hosts}
           actual = {p.name for p in incoming.iterdir()}
-          if actual != expected:
+          if actual != expected or not all((incoming / name).is_dir() for name in expected):
               raise RuntimeError(f"Expected the six validated payloads, got {sorted(actual)}")
           native = Path("dist-native")
           native.mkdir()
+          provenance = {
+              "native_payloads": {},
+              "cross_resources": {
+                  "run_id": os.environ["RESOURCE_RUN_ID"],
+                  "artifact": "gdcc-distribution-cross-resources",
+              },
+              "baseline_report": {
+                  "run_id": os.environ["BASELINE_RUN_ID"],
+                  "artifact": "gdcc-distribution-jar-size-report",
+              },
+          }
           for host in hosts:
-              shutil.move(incoming / ("gdcc-c-only-validated-" + host), native / host)
+              artifact = "gdcc-c-only-validated-" + host
+              run_id = os.environ["GITHUB_RUN_ID"]
+              if os.environ["REUSE_UNIX"] == "true" and host.startswith(("linux-", "macos-")):
+                  run_id = os.environ["VALIDATED_UNIX_RUN_ID"]
+              if os.environ["REUSE_WINDOWS_ARM64"] == "true" and host == "windows-arm64":
+                  run_id = os.environ["VALIDATED_WINDOWS_ARM64_RUN_ID"]
+              provenance["native_payloads"][host] = {"run_id": run_id, "artifact": artifact}
+              shutil.move(incoming / artifact, native / host)
+          Path("package-provenance.json").write_text(json.dumps(provenance, indent=2) + "\n", encoding="utf-8")
           PY
           python -u probe-clang-jni/package_distribution_jars.py \
             --native-root dist-native --resource-zip incoming-resources/bundles/resources-shared.zip \
@@ -578,8 +616,11 @@ jobs:
         shell: bash
         run: |
           if [[ -f comparison/fat-jar-comparison.md ]]; then
-            if [[ "$GITHUB_REF_NAME" == probe-clang-jni-c-only-windows-retry ]]; then
-              printf '\nLinux and macOS payloads were validated in run %s. Windows payloads were built and validated in run %s.\n' \
+            if [[ "$REUSE_WINDOWS_ARM64" == true ]]; then
+              printf '\nLinux and macOS payloads were built and validated in run %s. Windows ARM64 was built and validated in run %s. Windows x64 was built and validated in run %s.\n' \
+                "$VALIDATED_UNIX_RUN_ID" "$VALIDATED_WINDOWS_ARM64_RUN_ID" "$GITHUB_RUN_ID" >> comparison/fat-jar-comparison.md
+            elif [[ "$REUSE_UNIX" == true ]]; then
+              printf '\nLinux and macOS payloads were built and validated in run %s. Both Windows payloads were built and validated in run %s.\n' \
                 "$VALIDATED_UNIX_RUN_ID" "$GITHUB_RUN_ID" >> comparison/fat-jar-comparison.md
             fi
             cat comparison/fat-jar-comparison.md >> "$GITHUB_STEP_SUMMARY"
@@ -592,6 +633,7 @@ jobs:
           name: gdcc-c-only-fat-jar-size-comparison
           path: |
             comparison/fat-jar-comparison.*
+            package-provenance.json
             dist-jars/summary.json
             dist-jars/SHA256SUMS
             dist-native/*/metadata.json
