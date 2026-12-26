@@ -28,7 +28,7 @@ jobs:
           set -euo pipefail
           exe=Godot_v4.5.1-stable_win64.exe
           curl -fsSL --retry 3 -o godot.zip "https://github.com/godotengine/godot-builds/releases/download/4.5.1-stable/$exe.zip"
-          unzip -q godot.zip "$exe"
+          python -m zipfile -e godot.zip .
           export GODOT_BIN="$(cygpath -w "$PWD/$exe")"
           echo "GODOT_BIN=$GODOT_BIN" >> "$GITHUB_ENV"
           java Ci51930377245.java
@@ -44,7 +44,7 @@ jobs:
           set -euo pipefail
           dir=zig-x86_64-windows-0.15.2
           curl -fsSL --retry 3 -o zig.zip "https://zigmirror.com/$dir.zip"
-          unzip -q zig.zip
+          python -m zipfile -e zig.zip .
           "./$dir/zig.exe" version
           cygpath -w "$PWD/$dir" >> "$GITHUB_PATH"
           echo "ZIG=$(cygpath -w "$PWD/$dir/zig.exe")" >> "$GITHUB_ENV"
@@ -83,7 +83,7 @@ jobs:
           set -euo pipefail
           exe=Godot_v4.8-stable_win64.exe
           curl -fsSL --retry 3 -o ../godot48.zip "https://github.com/godotengine/godot-builds/releases/download/4.8-stable/$exe.zip"
-          unzip -q ../godot48.zip "$exe" -d ..
+          python -m zipfile -e ../godot48.zip ..
           export GODOT_BIN="$(cygpath -w "$PWD/../$exe")"
           ./gradlew cleanTest test -PeditorAddonTestOnly=true --tests "$LOOKUP" --no-daemon --info --console=plain
           python ../check.py fixed48
