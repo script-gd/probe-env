@@ -1,0 +1,169 @@
+diff --git a/src/main/java/gd/script/gdcc/frontend/sema/FrontendClassSkeletonBuilder.java b/src/main/java/gd/script/gdcc/frontend/sema/FrontendClassSkeletonBuilder.java
+index a4d37237..56c317d1 100644
+--- a/src/main/java/gd/script/gdcc/frontend/sema/FrontendClassSkeletonBuilder.java
++++ b/src/main/java/gd/script/gdcc/frontend/sema/FrontendClassSkeletonBuilder.java
+@@ -1968,6 +1968,7 @@ public final class FrontendClassSkeletonBuilder {
+             var topLevelHeader = discoverTopLevelHeader(
+                     unit,
+                     module.topLevelCanonicalNameMap(),
++                    classRegistry,
+                     discoveredHeadersInOrder,
+                     rejectedCandidates,
+                     rejectedSubtreeRoots,
+@@ -2036,6 +2037,7 @@ public final class FrontendClassSkeletonBuilder {
+     private @NotNull MutableClassHeader discoverTopLevelHeader(
+             @NotNull FrontendSourceUnit unit,
+             @NotNull Map<String, String> topLevelCanonicalNameMap,
++            @NotNull ClassRegistry classRegistry,
+             @NotNull List<MutableClassHeader> discoveredHeadersInOrder,
+             @NotNull List<RejectedClassHeader> rejectedCandidates,
+             @NotNull List<Node> rejectedSubtreeRoots,
+@@ -2056,6 +2058,17 @@ public final class FrontendClassSkeletonBuilder {
+                 FrontendRange.fromAstRange(topLevelClassRange(unit)),
+                 true
+         );
++        if (classRegistry.isGdClass(topLevelCanonicalName)) {
++            var message = topLevelSourceName.equals(topLevelCanonicalName)
++                    ? "Class name '" + topLevelSourceName + "' conflicts with a built-in Godot engine class. "
++                    + (classNameStatement == null ? "Rename the file or specify a different class_name." : "Rename the class.")
++                    : "Class '" + topLevelSourceName + "' maps to the built-in Godot engine class '"
++                    + topLevelCanonicalName + "'. Choose a different class mapping.";
++            diagnosticManager.error(CLASS_SKELETON_CATEGORY, message, unit.path(), topLevelHeader.range());
++            // Indexing even a rejected header here would shadow the engine class in other scripts' extends clauses.
++            rejectDiscoveredSubtree(topLevelHeader, rejectedCandidates, rejectedSubtreeRoots);
++            return topLevelHeader;
++        }
+         discoveredHeadersInOrder.add(topLevelHeader);
+         // Reject compiler-owned class-level identities at the source boundary: the coroutine
+         // state-class prefix (contract §1.3 rule 1) and the reserved sequences (`__sub__` /
+diff --git a/src/main/java/gd/script/gdcc/frontend/sema/FrontendModuleSkeleton.java b/src/main/java/gd/script/gdcc/frontend/sema/FrontendModuleSkeleton.java
+index c7233882..62ead874 100644
+--- a/src/main/java/gd/script/gdcc/frontend/sema/FrontendModuleSkeleton.java
++++ b/src/main/java/gd/script/gdcc/frontend/sema/FrontendModuleSkeleton.java
+@@ -7,6 +7,7 @@ import gd.script.gdcc.scope.ResolveRestriction;
+ import gd.script.gdcc.scope.Scope;
+ import gd.script.gdcc.scope.ScopeLookupResult;
+ import gd.script.gdcc.scope.ScopeTypeMeta;
++import gd.script.gdcc.scope.ScopeTypeMetaKind;
+ import gd.script.gdcc.scope.resolver.ScopeTypeResolver;
+ import gd.script.gdcc.type.GdType;
+ import org.jetbrains.annotations.NotNull;
+@@ -103,11 +104,23 @@ public record FrontendModuleSkeleton(
+         if (lexicalResult.isFound()) {
+             return lexicalResult;
+         }
++        return resolveMappedTypeMeta(scope, sourceName, restriction, topLevelCanonicalNameMap);
++    }
++
++    private static @NotNull ScopeLookupResult<ScopeTypeMeta> resolveMappedTypeMeta(
++            @NotNull Scope scope,
++            @NotNull String sourceName,
++            @NotNull ResolveRestriction restriction,
++            @NotNull Map<String, String> topLevelCanonicalNameMap
++    ) {
+         var mappedCanonicalName = findMappedTopLevelCanonicalName(sourceName, topLevelCanonicalNameMap);
+         if (mappedCanonicalName == null) {
+-            return lexicalResult;
++            return ScopeLookupResult.notFound();
+         }
+-        return scope.resolveTypeMeta(mappedCanonicalName, restriction);
++        // Rejected script mappings must not become aliases for the engine classes that blocked them.
++        var mapped = scope.resolveTypeMeta(mappedCanonicalName, restriction);
++        return mapped.isFound() && mapped.requireValue().kind() == ScopeTypeMetaKind.ENGINE_CLASS
++                ? ScopeLookupResult.notFound() : mapped;
+     }
+ 
+     public static @Nullable GdType tryResolveSourceFacingDeclaredType(
+@@ -122,16 +135,8 @@ public record FrontendModuleSkeleton(
+                 scope,
+                 typeText,
+                 (lookupScope, unresolvedTypeText) -> {
+-                    var mappedCanonicalName = findMappedTopLevelCanonicalName(
+-                            unresolvedTypeText,
+-                            topLevelCanonicalNameMap
+-                    );
+-                    if (mappedCanonicalName == null) {
+-                        return null;
+-                    }
+-                    var mappedTypeMeta = lookupScope.resolveTypeMeta(
+-                            mappedCanonicalName,
+-                            ResolveRestriction.unrestricted()
++                    var mappedTypeMeta = resolveMappedTypeMeta(
++                            lookupScope, unresolvedTypeText, ResolveRestriction.unrestricted(), topLevelCanonicalNameMap
+                     ).allowedValueOrNull();
+                     return mappedTypeMeta != null ? mappedTypeMeta.instanceType() : null;
+                 }
+diff --git a/src/test/java/gd/script/gdcc/backend/c/build/GodotGdextensionTestRunner.java b/src/test/java/gd/script/gdcc/backend/c/build/GodotGdextensionTestRunner.java
+index 0ff1e1c1..5f226363 100644
+--- a/src/test/java/gd/script/gdcc/backend/c/build/GodotGdextensionTestRunner.java
++++ b/src/test/java/gd/script/gdcc/backend/c/build/GodotGdextensionTestRunner.java
+@@ -22,6 +22,7 @@ import java.util.Map;
+ import java.util.Objects;
+ import java.util.concurrent.CompletableFuture;
+ import java.util.concurrent.ExecutionException;
++import java.util.concurrent.FutureTask;
+ import java.util.concurrent.TimeUnit;
+ import java.util.concurrent.TimeoutException;
+ import java.util.concurrent.atomic.AtomicBoolean;
+@@ -92,14 +93,19 @@ public final class GodotGdextensionTestRunner implements AutoCloseable {
+             Assumptions.assumeTrue(binary != null, "GODOT_BIN not found");
+             var process = new ProcessBuilder(binary.toString(), "--version").redirectErrorStream(true).start();
+             try {
++                // Godot on Windows can block flushing even a short version line until the pipe is read.
++                var reader = new FutureTask<>(process.getInputStream()::readAllBytes);
++                Thread.startVirtualThread(reader);
+                 if (!process.waitFor(10, TimeUnit.SECONDS)) {
+                     throw new IOException("Godot version probe timed out: " + binary);
+                 }
+-                var output = new String(process.getInputStream().readAllBytes(), StandardCharsets.UTF_8);
++                var output = new String(reader.get(5, TimeUnit.SECONDS), StandardCharsets.UTF_8);
+                 if (process.exitValue() != 0) {
+                     throw new IOException("Godot version probe failed: " + output);
+                 }
+                 cachedVersion = EngineVersion.parse(output);
++            } catch (ExecutionException | TimeoutException e) {
++                throw new IOException("Failed to read Godot version: " + binary, e);
+             } finally {
+                 process.destroyForcibly();
+             }
+diff --git a/src/test/java/gd/script/gdcc/frontend/sema/FrontendClassHeaderDiscoveryTest.java b/src/test/java/gd/script/gdcc/frontend/sema/FrontendClassHeaderDiscoveryTest.java
+index 690806d8..8f42a21a 100644
+--- a/src/test/java/gd/script/gdcc/frontend/sema/FrontendClassHeaderDiscoveryTest.java
++++ b/src/test/java/gd/script/gdcc/frontend/sema/FrontendClassHeaderDiscoveryTest.java
+@@ -12,6 +12,9 @@ import gd.script.gdcc.gdextension.ExtensionHeader;
+ import gd.script.gdcc.gdextension.ExtensionSingleton;
+ import gd.script.gdcc.lir.LirClassDef;
+ import gd.script.gdcc.scope.ClassRegistry;
++import gd.script.gdcc.scope.ResolveRestriction;
++import gd.script.gdcc.type.GdObjectType;
++import gd.script.gdcc.type.GdVariantType;
+ import dev.superice.gdparser.frontend.ast.Block;
+ import dev.superice.gdparser.frontend.ast.ClassDeclaration;
+ import dev.superice.gdparser.frontend.ast.ClassNameStatement;
+@@ -514,6 +517,26 @@ class FrontendClassHeaderDiscoveryTest {
+         assertEquals("MySprite", findSourceRelation(result, "Sprite2D").canonicalName());
+     }
+ 
++    @Test
++    void rejectedMappingDoesNotAliasAnEngineClassInAnotherScript() throws IOException {
++        var parser = new GdScriptParserService();
++        var diagnostics = new DiagnosticManager();
++        var conflict = parser.parseUnit(Path.of("actor.gd3"), "class_name Actor\n", diagnostics);
++        var consumer = parser.parseUnit(Path.of("consumer.gd3"), """
++                class_name Consumer
++                var actor: Actor
++                var sprite: Sprite2D
++                """, diagnostics);
++        var registry = new ClassRegistry(ExtensionApiLoader.loadDefault());
++        var result = buildSkeleton("names", List.of(conflict, consumer), Map.of("Actor", "Sprite2D"), registry, diagnostics);
++
++        var properties = findSourceRelation(result, "Consumer").topLevelClassDef().getProperties();
++        assertEquals(GdVariantType.VARIANT, properties.getFirst().getType());
++        assertEquals(new GdObjectType("Sprite2D"), properties.getLast().getType());
++        assertTrue(result.resolveSourceFacingTypeMeta(registry, "Actor", ResolveRestriction.unrestricted()).isNotFound());
++        assertTrue(result.resolveSourceFacingTypeMeta(registry, "Sprite2D", ResolveRestriction.unrestricted()).isAllowed());
++    }
++
+     @Test
+     void engineClassNamesFollowTheSelectedApi() throws IOException {
+         var parser = new GdScriptParserService();
