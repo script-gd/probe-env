@@ -1,0 +1,89 @@
+name: GDCC Windows Godot version probe
+on:
+  push:
+    branches: [probe/gdcc-win-51930377245]
+permissions:
+  contents: read
+jobs:
+  compare:
+    runs-on: windows-latest
+    timeout-minutes: 25
+    env:
+      BEFORE: d70a40332da65f184adaef6a215ff3abf0c8cdf8
+      BROKEN: 209e0d26b85acccaa564f85a407b9d9082e2cb45
+      LOOKUP: EditorAddonScriptLanguageEngineTest.lspLookupProxiesHoverAndDefinition
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: '25'
+      - name: Compare immediate and delayed reads of the same Windows pipe
+        run: |
+          set -euo pipefail
+          exe=Godot_v4.5.1-stable_win64.exe
+          curl -fsSL --retry 3 -o godot.zip "https://github.com/godotengine/godot-builds/releases/download/4.5.1-stable/$exe.zip"
+          unzip -q godot.zip "$exe"
+          export GODOT_BIN="$(cygpath -w "$PWD/$exe")"
+          echo "GODOT_BIN=$GODOT_BIN" >> "$GITHUB_ENV"
+          java Ci51930377245.java
+      - uses: actions/checkout@v6
+        with:
+          repository: script-gd/gdcc
+          ref: ${{ env.BROKEN }}
+          fetch-depth: 2
+          path: gdcc
+          persist-credentials: false
+      - name: Set up Zig 0.15.2
+        run: |
+          set -euo pipefail
+          dir=zig-x86_64-windows-0.15.2
+          curl -fsSL --retry 3 -o zig.zip "https://zigmirror.com/$dir.zip"
+          unzip -q zig.zip
+          "./$dir/zig.exe" version
+          cygpath -w "$PWD/$dir" >> "$GITHUB_PATH"
+          echo "ZIG=$(cygpath -w "$PWD/$dir/zig.exe")" >> "$GITHUB_ENV"
+      - name: Original inline reader on 4.5.1
+        working-directory: gdcc
+        run: |
+          set -euo pipefail
+          git switch --detach "$BEFORE"
+          ./gradlew cleanTest test -PeditorAddonTestOnly=true --tests "$LOOKUP" --no-daemon --info --console=plain
+          python ../check.py before
+      - name: Require the four header errors and one timeout on the unpatched revision
+        working-directory: gdcc
+        run: |
+          set -euo pipefail
+          git switch --detach "$BROKEN"
+          if ./gradlew cleanTest test -PincludeEditorAddonTest=true --tests "$LOOKUP" --tests FrontendClassHeaderDiscoveryTest --no-daemon --info --console=plain; then
+            echo "The unpatched revision unexpectedly passed"
+            exit 1
+          fi
+          python ../check.py broken
+      - name: Patched 4.5.1 frontend, version gates and engine integration
+        working-directory: gdcc
+        run: |
+          set -euo pipefail
+          git -C .. show HEAD:fix.patch | git apply --ignore-space-change -
+          git diff --stat
+          ./gradlew cleanTest test -PincludeEditorAddonTest=true --no-daemon --info --console=plain \
+            --tests FrontendClassHeaderDiscoveryTest --tests FrontendModuleSkeletonTest \
+            --tests GodotGdextensionTestRunnerTest --tests "$LOOKUP" \
+            --tests EditorAddonScriptLanguageEngineTest.lookupVersionGateKeepsScriptPathAndSaveWorking \
+            --tests CallGlobalInsnGenEngineTest.callGlobalGdScriptLanguageFunctionsShouldRunInRealGodot
+          python ../check.py fixed451
+      - name: Run the previously gated editor test on Godot 4.8
+        working-directory: gdcc
+        run: |
+          set -euo pipefail
+          exe=Godot_v4.8-stable_win64.exe
+          curl -fsSL --retry 3 -o ../godot48.zip "https://github.com/godotengine/godot-builds/releases/download/4.8-stable/$exe.zip"
+          unzip -q ../godot48.zip "$exe" -d ..
+          export GODOT_BIN="$(cygpath -w "$PWD/../$exe")"
+          ./gradlew cleanTest test -PeditorAddonTestOnly=true --tests "$LOOKUP" --no-daemon --info --console=plain
+          python ../check.py fixed48
