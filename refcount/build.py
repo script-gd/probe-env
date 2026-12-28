@@ -1,17 +1,21 @@
-"""Download the verified native editor and compile the probe without debug symbols."""
+"""Verify the native Godot 4.8 editor and export templates, compile one shared probe."""
 import hashlib
 import json
 import os
 from pathlib import Path
 import platform
+import shutil
 import subprocess as sp
 import sys
+import tempfile
 import zipfile
 
 ROOT = Path(__file__).resolve().parent
 RUNTIME = ROOT / "runtime"
 RESULTS = ROOT / "results"
 URL = "https://github.com/godotengine/godot-builds/releases/download/4.8-stable/"
+TEMPLATES = "Godot_v4.8-stable_export_templates.tpz"
+TEMPLATE_SHA256 = "b8469c093e25fab3b78c8e3e12474cd962550116ba363eac7bb83adc9c730c78"
 # SHA-256 digests of the release archives, not the individual executables.
 ASSETS = {
     "linux-x64": ("linux.x86_64", "df6cc1aa1dab73ae61bfe9607a4cbcd8e9d8312f1c2792bc7234c2c3bb3b8893"),
@@ -23,9 +27,9 @@ ASSETS = {
 }
 
 
-def call(*args):
+def call(*args, timeout=300):
     print("+", *args, flush=True)
-    sp.run(args, cwd=ROOT, check=True, timeout=300)
+    sp.run(args, cwd=ROOT, check=True, timeout=timeout)
 
 
 def capture(*args):
@@ -40,14 +44,21 @@ def sha256(path):
     return h.hexdigest()
 
 
+def verified_download(name, digest):
+    archive = RUNTIME / name
+    if archive.is_file() and sha256(archive) == digest:
+        return archive
+    call("curl", "-fsSL", "--retry", "3", "--connect-timeout", "30",
+         "--max-time", "600", "-o", archive, URL + name, timeout=900)
+    if sha256(archive) != digest:
+        raise SystemExit(f"Godot archive SHA-256 mismatch: {name}")
+    return archive
+
+
 def install_editor(target):
     suffix, digest = ASSETS[target]
     name = "Godot_v4.8-stable_" + suffix
-    archive = RUNTIME / (name + ".zip")
-    if not archive.is_file() or sha256(archive) != digest:
-        call("curl", "-fsSL", "--retry", "3", "--max-time", "240", "-o", archive, URL + archive.name)
-    if sha256(archive) != digest:
-        raise SystemExit("Godot release SHA-256 mismatch")
+    archive = verified_download(name + ".zip", digest)
     if target.startswith("macos-"):
         call("ditto", "-x", "-k", archive, RUNTIME)
         exe = RUNTIME / "Godot.app/Contents/MacOS/Godot"
@@ -58,6 +69,64 @@ def install_editor(target):
     if os.name != "nt":
         exe.chmod(0o755)
     return exe
+
+
+def copy_member(z, names, output):
+    available = set(z.namelist())
+    member = next((n for n in names if n in available), None)
+    if not member:
+        raise SystemExit(f"No member matching {names}. Candidates: "
+                         f"{[s for s in available if any(k in s for k in ('/windows_', '/linux_', '/macos', '/godot_macos_'))][:50]}")
+    print("Extracting", member, "->", output, flush=True)
+    with z.open(member) as src, output.open("wb") as dest:
+        shutil.copyfileobj(src, dest, length=1 << 20)
+    return member
+
+
+def extract_templates(archive, system, arch):
+    # Godot 4.8 uses templates/{linux_*.*,windows_*_*.exe,macos.zip}.
+    # Keep only the requested target, and stream the nested macOS ZIP to disk.
+    cpu = "x86_64" if arch == "x64" else "arm64"
+    result = {}
+    def extract(z, prefix=""):
+        for mode in ("debug", "release"):
+            directory = RUNTIME / mode
+            directory.mkdir(exist_ok=True)
+            if system == "linux":
+                names = [f"templates/linux_{mode}.{cpu}"]
+            elif system == "windows":
+                names = [f"templates/windows_{mode}_{cpu}.exe"]
+            else:
+                base = f"macos_template.app/Contents/MacOS/godot_macos_{mode}."
+                names = [base + "universal", base + cpu]
+            exe = directory / ("Godot.exe" if system == "windows" else "Godot")
+            member = copy_member(z, names, exe)
+            if system != "windows":
+                exe.chmod(0o755)
+            if system == "macos":
+                print("Template slices:", capture("lipo", "-archs", exe))
+                call("lipo", exe, "-verify_arch", cpu)
+            result[mode] = (exe, prefix + member)
+
+    with zipfile.ZipFile(archive) as tpz:
+        if system == "macos":
+            with tempfile.TemporaryDirectory(dir=RUNTIME) as tmp:
+                mac = Path(tmp) / "macos.zip"
+                member = copy_member(tpz, ["templates/macos.zip"], mac)
+                with zipfile.ZipFile(mac) as app:
+                    extract(app, member + "::")
+        else:
+            extract(tpz)
+    return result
+
+
+def stage_project(directory, library):
+    # Release templates can ignore the launch directory and disable --path.
+    # Run the unmodified native template next to an identical loose project.
+    (directory / "ext").mkdir(exist_ok=True)
+    for name in ("project.godot", "Main.tscn", "Main.gd", "ext/probe.gdextension", library):
+        shutil.copyfile(ROOT / name, directory / name)
+    (directory / "ext/.gdignore").touch()
 
 
 def compile_probe(system, arch):
@@ -97,6 +166,9 @@ def main():
         directory.mkdir(exist_ok=True)
         (directory / ".gdignore").touch()
     exe = install_editor(target)
+    archive = verified_download(TEMPLATES, TEMPLATE_SHA256)
+    templates = extract_templates(archive, system, arch)
+    engines = {"editor": str(exe), **{k: str(v[0]) for k, v in templates.items()}}
     if system == "windows":
         cpu = capture("powershell", "-NoProfile", "-Command", "(Get-CimInstance Win32_Processor).Name")
     elif system == "macos":
@@ -105,6 +177,9 @@ def main():
         cpu = capture("lscpu")
     metadata = dict(target=target, platform=platform.platform(), cpu=cpu, image=os.getenv("ImageVersion"),
                     editor=exe.name, archive_sha256=ASSETS[target][1], exe_sha256=sha256(exe),
+                    template_archive=TEMPLATES, template_archive_sha256=TEMPLATE_SHA256,
+                    templates={k: dict(member=member, exe_sha256=sha256(path))
+                               for k, (path, member) in templates.items()},
                     commit=os.getenv("GITHUB_SHA"))
     print(json.dumps(metadata))
     (RESULTS / "machine.json").write_text(json.dumps(metadata, indent=2), encoding="utf-8")
@@ -114,8 +189,14 @@ def main():
     if not header.is_file():
         raise SystemExit("Missing GDExtension header")
     compile_probe(system, arch)
+    library = {"linux": "ext/libprobe.so", "windows": "ext/probe.dll", "macos": "ext/libprobe.dylib"}[system]
+    for path, _ in templates.values():
+        stage_project(path.parent, library)
+    metadata["probe_sha256"] = sha256(ROOT / library)
+    (RESULTS / "machine.json").write_text(json.dumps(metadata, indent=2), encoding="utf-8")
+    (RUNTIME / "engines.json").write_text(json.dumps(engines, indent=2), encoding="utf-8")
     (RUNTIME / "engine.txt").write_text(str(exe), encoding="utf-8")
-    print("Native editor:", exe)
+    print("Native engines:", engines)
 
 
 if __name__ == "__main__":
