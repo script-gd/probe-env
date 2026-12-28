@@ -1,0 +1,39 @@
+name: ObjectDB 100k | native Godot 4.8
+on:
+  push:
+    branches: [objectdb-live-48]
+    paths: ['objectdb/**', '.github/workflows/objectdb.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  benchmark:
+    name: ${{ matrix.target }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 18
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {os: ubuntu-24.04, target: linux-x64}
+          - {os: ubuntu-24.04-arm, target: linux-arm64}
+          - {os: windows-2025, target: windows-x64}
+          - {os: windows-11-arm, target: windows-arm64}
+          - {os: macos-26-intel, target: macos-x64}
+          - {os: macos-26, target: macos-arm64}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - name: Native object liveness
+        working-directory: objectdb
+        shell: bash
+        run: |
+          if [[ "$RUNNER_OS" == Windows ]]; then py=python; else py=python3; fi
+          "$py" -u driver.py ${{ matrix.target }}
+      - uses: actions/upload-artifact@v6
+        if: always()
+        with:
+          name: objectdb-${{ matrix.target }}
+          path: objectdb/results/
+          if-no-files-found: warn

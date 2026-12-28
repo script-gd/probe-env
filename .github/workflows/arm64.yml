@@ -1,6 +1,7 @@
 name: Native ARM64 TinyCC
 on:
   push:
+    branches-ignore: [objectdb-live-48]
   workflow_dispatch:
 permissions:
   contents: read

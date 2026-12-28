@@ -1,0 +1,12 @@
+[configuration]
+entry_symbol = "bench_init"
+compatibility_minimum = "4.8"
+reloadable = false
+
+[libraries]
+linux.x86_64 = "res://ext/libbench.so"
+linux.arm64 = "res://ext/libbench.so"
+windows.x86_64 = "res://ext/bench.dll"
+windows.arm64 = "res://ext/bench.dll"
+macos.x86_64 = "res://ext/libbench.dylib"
+macos.arm64 = "res://ext/libbench.dylib"
