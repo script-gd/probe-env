@@ -1,15 +1,15 @@
-name: ObjectDB 100k | macOS ARM64 age profile
+name: ObjectDB 100k | macOS x64 age profile
 on:
   push:
     branches: [objectdb-live-48]
-    paths: ['.github/workflows/objectdb-arm-age.yml']
+    paths: ['.github/workflows/objectdb-intel-age.yml']
   workflow_dispatch:
 permissions:
   contents: read
 jobs:
   benchmark:
-    name: macos-arm64
-    runs-on: macos-26
+    name: macos-x64
+    runs-on: macos-15-intel
     timeout-minutes: 35
     steps:
       - uses: actions/checkout@v5
@@ -17,10 +17,10 @@ jobs:
           persist-credentials: false
       - name: Native object liveness
         working-directory: objectdb
-        run: python3 -u driver.py macos-arm64 age
+        run: python3 -u driver.py macos-x64 age
       - uses: actions/upload-artifact@v6
         if: always()
         with:
-          name: objectdb-macos-arm64
+          name: objectdb-macos-x64
           path: objectdb/results/
           if-no-files-found: warn
