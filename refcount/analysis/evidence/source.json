@@ -1,0 +1,38 @@
+{
+  "windows-x64": {
+    "commit": "7af40c95183f110a711aa8187bda0037219880dc",
+    "job": "https://github.com/script-gd/probe-env/actions/runs/52272539334/job/161652817348",
+    "artifact_id": 18041560587,
+    "sha256": "384726181e43855a62aad9a16ee5ff2ab7e6d9ea8f036fb6c798c47191ca4ca7"
+  },
+  "linux-arm64": {
+    "commit": "7af40c95183f110a711aa8187bda0037219880dc",
+    "job": "https://github.com/script-gd/probe-env/actions/runs/52272539334/job/161652817322",
+    "artifact_id": 18041371312,
+    "sha256": "c2e51a67edadea21df5eb04067fab91e254a0f8f95b99092405e04e8abbe7291"
+  },
+  "linux-x64": {
+    "commit": "7af40c95183f110a711aa8187bda0037219880dc",
+    "job": "https://github.com/script-gd/probe-env/actions/runs/52272539334/job/161652816886",
+    "artifact_id": 18040521703,
+    "sha256": "60060ef6a64770b5df72588c9c1e9bcdb0892fc7271c91eae29f36a0c49a003c"
+  },
+  "macos-x64": {
+    "commit": "7af40c95183f110a711aa8187bda0037219880dc",
+    "job": "https://github.com/script-gd/probe-env/actions/runs/52272539334/job/161652817416",
+    "artifact_id": 18039508225,
+    "sha256": "0841e1674757b0be59c1bce41d0c73cc465d3ce68d97a29f036712f5373977da"
+  },
+  "windows-arm64": {
+    "commit": "7af40c95183f110a711aa8187bda0037219880dc",
+    "job": "https://github.com/script-gd/probe-env/actions/runs/52272539334/job/161652817515",
+    "artifact_id": 18039464064,
+    "sha256": "0b2fed15cc7ffe40e117b2106a49a63af53af75521fa6b9d1515d6d78b5b0106"
+  },
+  "macos-arm64": {
+    "commit": "7af40c95183f110a711aa8187bda0037219880dc",
+    "job": "https://github.com/script-gd/probe-env/actions/runs/52272539334/job/161652817288",
+    "artifact_id": 18041306689,
+    "sha256": "c484e4970276a32688b8a3287168091cf0ba084ddd5e96194a5156676bf8ba8b"
+  }
+}
