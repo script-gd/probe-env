@@ -1,0 +1,30 @@
+{
+  "commit": "0462ee97f9ef297bb2e104728894c04e169d896b",
+  "run": 52247225551,
+  "targets": {
+    "linux-x64": {
+      "artifact_id": 18029623400,
+      "sha256": "10e8bc30109f9fcabf37ac4e129e60aa4d96af8696c3f11051511662e63ec51f"
+    },
+    "linux-arm64": {
+      "artifact_id": 18028514992,
+      "sha256": "706f5b49bbfc2dd6bec937d1f15fc87cad097e94d8e0fbf34c5fa682a04d105a"
+    },
+    "windows-x64": {
+      "artifact_id": 18030387082,
+      "sha256": "eb092e2e860044a5ec1bc51c6f0c4a6251991e6f6f04e1facf1b3155a4a46efe"
+    },
+    "windows-arm64": {
+      "artifact_id": 18029967547,
+      "sha256": "fd5445386bd2904042297f4ebba405e56001f4469f35b824ceba09058ae31837"
+    },
+    "macos-x64": {
+      "artifact_id": 18031460708,
+      "sha256": "5c54f24e010abca9d26589615a54f7eb8a79e7afcde0e85069699e728a642146"
+    },
+    "macos-arm64": {
+      "artifact_id": 18031071117,
+      "sha256": "3b8020c3a8c811be4e93050557e8b00657acb1103f04e4f91088c2a762e35e12"
+    }
+  }
+}
