@@ -113,8 +113,27 @@ n=int(os.getenv('ODB_RUNS','5'))
 if not 1<=n<=30: raise SystemExit('invalid runs')
 
 suite = sys.argv[2] if len(sys.argv)>2 else 'objectdb'
+if suite == 'age':
+    if any(out.glob('p*-r*.csv')):
+        raise SystemExit('Use an empty output directory for the aging benchmark')
+    build('age/bench_age.cpp')
+    # Rotate the scenario run order. All four ratios run on the same native VM.
+    pct_order = [25, 75, 50, 90]
+    for i in range(1,n+1):
+        for pct in pct_order:
+            prefix=f'p{pct}-r{i}'
+            env.update(ODB_RUN=str(i),ODB_PCT=str(pct),ODB_CSV=f'results/{prefix}.csv',
+                       ODB_LOG=f'results/{prefix}.log')
+            call(godot,'--headless','--single-threaded-scene','--path',ROOT,'res://binding/Handles.tscn')
+            probe=(out/(prefix+'.log')).read_text()
+            if 'BENCH_PASS postcheck=ok samples=800' not in probe:
+                raise SystemExit('missing postcheck: '+prefix)
+            print(prefix, next(line for line in probe.splitlines() if line.startswith('HISTORY ')))
+        pct_order=pct_order[1:]+pct_order[:1]
+    call(sys.executable,'age/summary.py',out,str(n))
+    raise SystemExit(0)
 if suite not in ('objectdb','binding','both'):
-    raise SystemExit('expected objectdb, binding or both')
+    raise SystemExit('expected objectdb, binding, both or age')
 if suite in ('binding','both'):
     handles = out/'binding'
     handles.mkdir(exist_ok=True)

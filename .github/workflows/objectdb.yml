@@ -2,15 +2,20 @@ name: ObjectDB 100k | native Godot 4.8
 on:
   push:
     branches: [objectdb-live-48]
-    paths: ['objectdb/*.cpp', 'objectdb/*.hpp', 'objectdb/*.py', 'objectdb/Main.*', 'objectdb/project.godot', 'objectdb/ext/**', 'objectdb/binding/**', '.github/workflows/objectdb.yml']
+    paths: ['objectdb/*.cpp', 'objectdb/*.hpp', 'objectdb/*.py', 'objectdb/Main.*', 'objectdb/project.godot', 'objectdb/ext/**', 'objectdb/binding/**', 'objectdb/age/*.cpp', 'objectdb/age/*.hpp', 'objectdb/age/summary.py', '.github/workflows/objectdb.yml']
   workflow_dispatch:
+    inputs:
+      suite:
+        type: choice
+        options: [age, both, objectdb, binding]
+        default: age
 permissions:
   contents: read
 jobs:
   benchmark:
     name: ${{ matrix.target }}
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 18
+    timeout-minutes: 35
     strategy:
       fail-fast: false
       matrix:
@@ -27,10 +32,12 @@ jobs:
           persist-credentials: false
       - name: Native object liveness
         working-directory: objectdb
+        env:
+          SUITE: ${{ inputs.suite || 'age' }}
         shell: bash
         run: |
           if [[ "$RUNNER_OS" == Windows ]]; then py=python; else py=python3; fi
-          "$py" -u driver.py ${{ matrix.target }} both
+          "$py" -u driver.py ${{ matrix.target }} "$SUITE"
       - uses: actions/upload-artifact@v6
         if: always()
         with:
