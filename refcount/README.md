@@ -1,77 +1,102 @@
-# Godot 4.8 RefCounted 跨平台微基准
+# Godot 4.8 RefCounted 编辑器与导出模板实测
 
-在真实 GDExtension 内测量一次 `reference()` 紧接一次 `unreference()` 的耗时，覆盖 Windows、Linux、macOS 的 x64 和 ARM64。使用官方 Godot 4.8 stable 编辑器，不修改引擎，不下载调试符号，不硬编码函数地址或对象字段偏移。
+同一份原生 GDExtension 在 Windows、Linux、macOS 的 x64 和 ARM64 上分别运行于官方编辑器、Debug 导出模板和 Release 导出模板。定位过程不读取内存分配器前缀，也不需要调试符号、指令解码或预存函数地址。只测单线程、无并发修改的对象引用管理。
 
-- [六平台耗时、定位结果和波动范围](analysis/RESULTS.md)
-- [全部汇总 CSV](analysis/summary.csv) 与 [原始产物及 SHA-256](analysis/evidence/source.json)
-- [原始 GitHub Actions 运行](https://github.com/script-gd/probe-env/actions/runs/52272539334) 和 [工作流](../.github/workflows/refcount.yml)
-- [定位实现](locator.hpp)、[GDExtension 微基准](probe.cpp)、[采样与校验](run.py)
+- [完整结果和每个目标的原始产物链接](analysis/templates/RESULTS.md)
+- [计时汇总](analysis/templates/summary.csv)、[同进程配对比较](analysis/templates/paired.csv)、[定位表](analysis/templates/layout.csv)
+- [工作流](../.github/workflows/refcount.yml)、[构建](build.py)、[采样](run.py)、[定位](locator.hpp)、[计时](probe.cpp)
+- [上一轮编辑器专测](https://github.com/script-gd/probe-env/tree/334833389f6b03fabadb860b12545d6f0f06659e/refcount) 保留供历史对照。新结果使用同一台 runner 重新测量的编辑器基线。
 
-## 核心结果
+## 实测结论
 
-以下是 [六平台主运行](https://github.com/script-gd/probe-env/actions/runs/52272539334) 的结果。中间四列为 10 万对象随机访问、起始 RC=1 与 2 各占一半时的 ns/对，越低越好。后三列按起始引用计数划分，显示 hybrid 相对 ptrcall 的吞吐量倍数。
+[六平台 GitHub Actions 主运行](https://github.com/script-gd/probe-env/actions/runs/52291184146) 覆盖 18 个引擎构建。90 个独立计时进程、486 组、48,600 个原始样本均已从日志复算。每份编辑器的二进制 SHA-256、成员指针位置、引用计数偏移与三个函数的相对地址均和[上一轮](analysis/RESULTS.md)相符。旧偏移和地址未作为本轮输入。
 
-| 平台 | ptrcall | 直调原函数 | CAS 回退 ptrcall | 混合 | 混合加速 | 全 RC=1 加速 | 全 RC=2 加速 |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| Windows x64 | 61.33 | 44.07 | 39.22 | **33.54** | 1.83× | 1.38× | 2.56× |
-| Windows ARM64 | 31.61 | 25.91 | 25.48 | **22.11** | 1.43× | 1.17× | 2.18× |
-| Linux x64 | 52.11 | 32.95 | 34.43 | **26.33** | 1.98× | 1.23× | 3.00× |
-| Linux ARM64 | 74.90 | 45.11 | 43.47 | **41.41** | 1.81× | 0.93× | 7.53× |
-| macOS x64 | 151.11 | 109.61 | 112.99 | **88.93** | 1.70× | 1.25× | 2.67× |
-| macOS ARM64 | 71.35 | **64.25** | 69.54 | 67.80 | 1.05× | 0.81× | 1.42× |
+以下是 10 万对象随机混合访问时的每对加减引用耗时，单位 ns。起始 RC 为 1 和 2 的对象各半。前三个耗时列均为 counted，最后两个耗时列为同机 Release 的对照。相对官方倍数为 Release 下 ptrcall 耗时除以 counted 耗时。
 
-- 混合负载下，30 个进程里 hybrid 均快于 ptrcall。与 engine 直调比较，hybrid 在 Windows 两个架构、Linux x64 和 macOS x64 各胜出 5 次，Linux ARM64 胜出 4 次，macOS ARM64 胜出 0 次。
-- 全 RC=1 时每次都走低计数回调分支，hybrid 还要读取计数。在 Linux ARM64 和 macOS ARM64 随机访问时，各 5 个进程里 hybrid 都慢于 ptrcall。
-- 全 RC=2 时每个平台的随机访问都受益。Linux ARM64 的 7.53× 波动尤其明显，同一进程内的配对加速范围为 4.89–9.04×，同一热对象为约 1.94×。这组数字不能直接外推到每帧性能。
-- 对 GDCC，优先利用已证明的所有权来消除不可观察的引用计数操作。剩余调用可按目标平台和引用计数分布评估直调或混合方案。当前实验尚未证明任何私有路径适合通用生产部署。
+| 平台 | 编辑器 | Debug | Release | Release ptrcall | Release 直调 | 相对官方 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Windows x64 | 24.08 | 22.42 | 20.56 | 29.13 | 21.92 | 1.42× |
+| Windows ARM64 | 56.77 | 46.79 | 41.29 | 43.42 | 34.36 | 1.05× |
+| Linux x64 | 30.59 | 30.58 | 24.36 | 36.29 | 27.53 | 1.49× |
+| Linux ARM64 | 32.83 | 33.92 | 30.29 | 46.87 | 31.68 | 1.55× |
+| macOS x64 | 107.71 | 108.65 | 112.19 | 155.87 | 126.27 | 1.39× |
+| macOS ARM64 | 66.82 | 63.89 | 33.77 | 36.80 | 31.71 | 1.09× |
 
-[另行提交的 macOS 15 ARM64 补测](https://github.com/script-gd/probe-env/actions/runs/52274173119) 在 GitHub 分配 runner 之前被取消，没有执行任何测量。上表的两个 macOS 目标均来自成功的 macOS 26 主矩阵。
+- Release 混合负载下，30 个进程中 counted 全部快于 ptrcall。与直接调用引擎函数相比，三个 x64 平台各胜出 5 次，Linux ARM64 胜出 3 次，macOS ARM64 胜出 1 次，Windows ARM64 胜出 0 次。后两者优先考虑直调，Linux ARM64 的小幅优势还需要具体项目验证。
+- 与不维护在途计数的 hybrid 相比，Release 中 counted 在混合负载的耗时增加 4.9%～29.7%。当所有对象均走 2→3→2 快速路径时，随机访问增幅为 20.9%～134.7%，同一热对象为 6.0%～75.3%。这反映整个路径的差异，包括代码生成与访存效应，不能单独归因于指令延迟。
+- 全部对象起始 RC=1 时两个版本都会调用原函数，额外两次原子操作不会执行。三个 ARM64 平台在该 Release 随机场景下，counted 均慢于公开接口。GDCC 应根据真实所有权和访问分布选择实现，不能仅按 CPU 指令集选择。
 
-## 基准如何工作
+![各场景增加在途计数后的耗时变化](analysis/templates/counter-cost.svg)
 
-每个进程先完成定位和行为校验，再用 `classdb_construct_object3` 创建 100,000 个原生 RefCounted 对象并发送 POSTINITIALIZE。该构造接口已交付一份引用。计时对象不挂脚本、实例绑定或扩展子类，计时发生在一个调用线程上，无并发修改。已持有的对象不会在计时期间销毁。
+## 如何在没有分配前缀时定位
 
-| 模式 | 每次加减引用执行的操作 |
+### 找到原函数
+
+用公开的 [classdb_get_method_bind](https://github.com/godotengine/godot/blob/4.8-stable/core/extension/gdextension_interface.cpp#L1633-L1655) 取得 reference、unreference、init_ref 和 get_reference_count 四个绑定。前三者是同一个类上的非虚 bool()，最后一个是 int() const。Godot 4.8 的 [MethodBindTR / MethodBindTRC](https://github.com/godotengine/godot/blob/4.8-stable/core/object/method_bind_common.h#L215-L314) 在基类之后保存成员函数指针。
+
+本实验按照 [MethodBind 的公开源码](https://github.com/godotengine/godot/blob/4.8-stable/core/object/method_bind.h#L38-L56) 定义 64 位公共字段布局。运行时用 [Main.gd](Main.gd) 的引擎特性校验实际构建，编辑器和 Debug 还需计入一个参数名向量。由此计算成员指针的位置，在绑定对象内做正向读取。校验三个相同签名的虚表地址一致、四个函数互异、this 调整为零、入口均位于主程序代码段。Windows 使用 PE 可执行节，Linux 使用 ELF 可执行 PT_LOAD，macOS 使用 Mach-O 的 __TEXT,__text。最后通过直接调用和公开 getter 检查计数方向、返回值与回调行为。
+
+这个方案仍依赖 Godot 4.8 的两种私有 MethodBind 布局。它消除了对内存分配器的依赖，没有消除对 C++ ABI 的依赖。表里的 RVA 是每次启动测得的输出，不能作为其他构建的输入。
+
+### 用两个临时对象识别两个计数器
+
+[Theme](https://github.com/godotengine/godot/blob/4.8-stable/scene/resources/theme.h#L39-L118) 经 Resource 继承自 RefCounted。它有 9 个内嵌 [HashMap](https://github.com/godotengine/godot/blob/4.8-stable/core/templates/hash_map.h#L62-L85)，每个至少包含 4 个指针和两个 32 位整数。仅这些成员在上述 64 位构建中就占至少 360 字节。探针只在两个**原生 Theme** 对象起始的 360 字节内读取对齐候选项。该下界不能用于扫描普通 RefCounted。后者只在定位成功后读取两个已验证字段。
+
+1. 通过 classdb_construct_object3 创建独立对象 A、B，发送 POSTINITIALIZE。各自已有一份强引用。用 object_get_instance_binding 为两者注册引用变更回调。
+2. 仅通过官方 ptrcall 将计数对依次变为 (1,1)、(2,1)、(2,2)、(2,3)、(1,3)、(1,2)、(1,1)。每一步先用公开 getter 核验，保留两个对象上均符合全部轨迹的字段。
+3. 同时筛选 dereference_count。每步操作完成后两者都应为 0。在 1→2 增加回调中两者都为 0，在 2→1 减少回调中仅操作对象为 1。回调中不调用引擎。整个发现过程对候选字段只读。
+4. 两种字段必须各有唯一候选，并且符合 [RefCounted 的字段顺序](https://github.com/godotengine/godot/blob/4.8-stable/core/object/ref_counted.h#L36-L55)。pending 与 rc 相距两个 32 位计数器，中间是 refcount_init。这个关系只用于二次确认。释放 Theme 后再以普通 RefCounted 交叉检查。
+
+### 比较的六种方法
+
+| 方法 | 做法 |
 | --- | --- |
-| ptrcall | 缓存 MethodBind 和接口函数指针，经官方 object_method_bind_ptrcall 调用。未包含 GDCC 其他包装、类型检查或查表开销。 |
-| engine | 从四个绑定对象中定位函数指针，按目标平台的非虚成员函数调用约定直调原始函数，保留引擎计数、回调和销毁判定。 |
-| guarded | 已初始化且存活的对象上，增加前 RC ≥ 2 且不溢出、减少前 RC ≥ 3 时，先 acquire 读取，再尝试一次 acq_rel CAS。其他情况或 CAS 失败时走 ptrcall。 |
-| hybrid | 与 guarded 使用相同的计数条件，回退时直接调用 engine 的函数。快速减引用成功时返回 false，表示无需销毁。 |
-| pinned | 整段操作已有两份独立强引用，直接用 acq_rel fetch_add 和 fetch_sub。仅估算受限情形的操作成本，省去了返回值判断。 |
+| ptrcall | 预缓存 MethodBind 和接口函数指针，作为公开接口基线。 |
+| engine | 直接调用已验证的原始成员函数，保留 Godot 内部逻辑。 |
+| guarded | 尝试条件 CAS，其他情况或 CAS 失败回退 ptrcall。 |
+| hybrid | 与 guarded 相同，回退改为 engine。快速减引用时不维护 dereference_count。 |
+| counted | 在 hybrid 的 CAS 减引用尝试前后维护 dereference_count。 |
+| pinned | 仅在另有两份强引用完整覆盖整个测量时执行原子加减，省去返回值检查。 |
 
-每个进程使用固定种子打乱对象索引，所有方法共用同一访问序列。不同 C++ 标准库的 std::shuffle 实现可能产生不同排列。hot 重复操作同一对象，random 遍历打乱的全部对象。起始 RC 为 1 或 2，mix 将恰好 50,000 个 RC=1 和 50,000 个 RC=2 的对象混排。每个场景预热一轮，再测 20 轮，轮换方法的起始顺序。每轮执行 400,000 对加减引用。计时包含循环与布尔结果检查所需的累加工作，排除定位、构造、首尾校验和最终销毁。Linux 将进程绑定至一个可用 CPU，Windows 和 macOS 使用系统调度。
+计数器操作使用与 [SafeNumeric](https://github.com/godotengine/godot/blob/4.8-stable/core/templates/safe_refcount.h#L73-L87) 一致的 acquire 读取和 acq_rel 读改写。只有增加前 RC ≥ 2 且不会溢出、减少前 RC ≥ 3 才尝试相应的快速路径。下列为 counted 的减引用逻辑，调用方必须已经持有强引用。
 
-各平台启动 5 个独立进程。表内耗时先取同一进程 20 轮中位数，再取 5 个进程中位数的中位数。每秒百万对操作可用 1000 除以 ns/对换算。汇总加速比使用 ptrcall 汇总耗时除以对应方法汇总耗时。另列出每个进程内单独计算的加速比范围和中位数，避免跨进程噪声掩盖结果。单台虚拟机的结果可用于比较同一环境里的方法，不能单独归因于某种 CPU 架构。
+```cpp
+auto n = rc.load(std::memory_order_acquire);
+if (n >= 3) {
+    pending.fetch_add(1, std::memory_order_acq_rel);
+    bool ok = rc.compare_exchange_strong(n, n-1, std::memory_order_acq_rel);
+    pending.fetch_sub(1, std::memory_order_acq_rel);
+    if (ok) return false;
+}
+return direct_unref(object);
+```
 
-## 无符号定位
+CAS 成功后引用数至少为 2，无需销毁。注销后不再触碰对象。CAS 失败时必须先注销，再回退原函数，避免最后一次释放在引擎中等待自己尚未注销的计数。低引用数由 [引擎原函数](https://github.com/godotengine/godot/blob/4.8-stable/core/object/ref_counted.cpp#L74-L135) 负责回调、销毁判定和等待。`try_counted` 的额外测试强制传入过期预期值以触发失败，随后验证成功路径与最终释放。低计数通知在 1→2→1 时为增加和减少各一次，在 2→3→2 时均为零。所有方法均在计时前验证。
 
-1. 通过 [classdb_get_method_bind](https://github.com/godotengine/godot/blob/4.8-stable/core/extension/gdextension_interface.cpp#L1633-L1655) 获取 RefCounted 的 reference、unreference、init_ref 和 get_reference_count。前三者是同一类的非虚 bool()，第四个是 int() const。[MethodBindTR 和 MethodBindTRC](https://github.com/godotengine/godot/blob/4.8-stable/core/object/method_bind_common.h#L215-L314) 在相同的基类之后保存成员函数指针。
-2. 只对经校验的 4.8 官方编辑器使用 [Memory::alloc_static](https://github.com/godotengine/godot/blob/4.8-stable/core/os/memory.cpp#L81-L112) 的 DEBUG_ENABLED 前缀，从 [内存头](https://github.com/godotengine/godot/blob/4.8-stable/core/os/memory.h#L53-L62) 读取原生分配大小，限定检查范围。检查四个绑定的大小和前三个绑定的虚表指针。找出位于四者相同位置、各不相同、全部指向主程序可执行区域的成员函数指针，要求无需调整 this。只接受唯一匹配。Windows 检查 PE 可执行节，Linux 检查 ELF 可执行 PT_LOAD，macOS 检查 Mach-O 的 __TEXT,__text。
-3. 新建两个独立对象 A、B，仅通过官方 ptrcall 令其计数依次经过 (1,1)、(2,1)、(2,2)、(2,3)、(1,3)、(1,2)、(1,1)。每步用公开 getter 确认计数，在各自的分配范围内，求所有符合轨迹的对齐 32 位字段交集。必须恰好剩一个偏移。定位过程不会试写候选字段，也无需解码 x86 或 ARM 指令。
-4. 对 A 和 B 分别验证直调 getter 和增减引用的方向、返回值，并与官方读取和识别出的字段逐步比对。在单独绑有回调的对象上，逐个验证 1→2→1 通知各一次，2→3→2 均为零。另验证 hybrid 的最终释放返回 true，再交给 object_destroy。计时过程中按场景检查全部对象的计数。五次启动必须独立完成，原始结果审计还会检查各次相对地址是否相同。
+## 如何解读计时
+
+每个目标校验官方发行包 SHA-256，从 4.8 stable 的同一个 TPZ 中提取对应的 Debug 和 Release 桌面模板。macOS 使用其中的通用二进制并校验目标切片。每台 runner 只编译一次动态库，复制到两个模板的同构项目旁，直接启动模板运行松散项目文件，不经过导出打包、资源导入或脚本字节码转换。启动前检查引擎版本、架构、编辑器或模板标志，拒绝把编辑器当成导出模板。测试在 GDExtension 初始化函数内同步执行，排除项目启动和文件加载时间。
+
+每个构建先做一次只校验不计时的启动，再轮换执行 5 个独立计时进程。每次创建 100,000 个普通原生 RefCounted。计时对象上没有脚本和实例绑定。hot 反复访问同一个对象，random 打乱全部对象后顺序遍历。起始 RC 为 1 或 2，mix 恰好各有 50,000 个。所有方法共用同一访问序列，固定随机种子，不同 C++ 标准库生成的排列可不同。每个场景预热一轮，然后轮换起始方法进行 20 轮测量，每轮 400,000 对加减引用。计时包含循环与布尔结果累加，排除方法解析、前后计数校验和最终销毁。Linux 绑定单个可用逻辑 CPU，Windows 和 macOS 使用系统调度。
+
+所有汇总值先取单进程各组 20 轮中位数，再取五个进程中位数的中位数。只在同一平台同一组内比较。混合分布是人工构造的，实际收益取决于引用计数分布、对象局部性、回调及机器负载。同一进程的两个方法也分时运行，差值包含代码布局和测量噪声。
 
 ## 适用范围
 
-这是一项私有 ABI 实验。编辑器的内存前缀和调试符号是不同的东西。定位过程无需 PDB、DWARF、dSYM 或符号表，但当前边界判定依赖带 DEBUG_ENABLED 的原生编辑器内存布局。普通 release 导出模板、自定义编译器、其他引擎版本及启用不同指针表示的目标不在验证范围内。不能在未经验证的分配器上直接读前缀，也不能把表中的相对地址当成跨构建常量。
+探针只支持已校验的官方 4.8 桌面构建。定位验证失败时中止测量，以免误报为优化成功。产品应在进入私有路径前验证适用性，未经验证的版本、编译配置和对象统一使用受支持的接口。结果没有验证并发销毁、脚本重入、销毁否决、计数溢出或弱引用升级。维护在途计数可补上快速路径省略的一项引擎操作，单线程性能测试无法证明线程安全。没有强引用保障的裸指针仍然不适用。
 
-探针在检测到布局不符时终止该次测量。产品实现应先验证构建与布局前提，无法确认时使用官方接口。可在同一构建的所有对象间复用已验证的偏移和函数指针，在每次加载新引擎进程时重新定位。私有成员表示、原子类型的二进制兼容和以普通函数指针传递 this 都超出了 GDExtension 稳定 ABI 的承诺。
+## 复现
 
-[Godot 4.8 的原始实现](https://github.com/godotengine/godot/blob/4.8-stable/core/object/ref_counted.cpp#L74-L135) 在低计数时通知脚本、扩展和实例绑定。引用数为零时不可复活。最后一次释放还需要尊重销毁否决和等待在途释放。快速减引用绕过了 dereference_count 的递增递减，CAS 仅保证单个字段的条件更新。没有验证并发释放、脚本重入、销毁否决、溢出或弱指针升级。这些情形继续使用引擎语义。所有快速路径都要求有独立的强引用保障指针的有效性。仅凭 ObjectID 或一次存活查询无法建立这个条件。
-
-## 复现与审计
-
-在仓库根目录执行下列命令。在线复测需要本机 Python 3.9+、curl、对应原生编译器，以及能够下载 Godot 发行包的网络。Windows 可在 Git Bash 中将 python3 替换为 python。
+仓库根目录下使用 Python 3.9+。重新计算归档结果无需 Godot，重新测量需要原生 C++17 编译器、curl 和访问 GitHub 发布包的网络。
 
 ```bash
-# 仅使用已归档的证据重新计算并验证表格，无需 Godot 或联网
-python3 refcount/analysis/audit.py
-
-# 可选，在 Linux 或 macOS 上用合成数据测试唯一匹配和四类拒绝条件
+# 校验归档哈希、所有进程日志、CSV 和中位数，重新生成新报告
+python3 refcount/analysis/report_templates.py
+# Linux 或 macOS 下运行无前缀布局测试
 python3 refcount/analysis/test_locator.py
-
-# 重新下载校验过的编辑器、生成头文件、构建并在当前原生目标执行
+# 当前主机重新测量，将最后的参数替换为对应平台名
 python3 refcount/build.py
-python3 refcount/run.py "$(cat refcount/runtime/engine.txt)" linux-x64
+python3 refcount/run.py --matrix linux-x64
 ```
 
-第二个命令组最后的标签按当前环境替换为 linux-x64、linux-arm64、windows-x64、windows-arm64、macos-x64 或 macos-arm64。原生运行结果写入 refcount/results/，不会覆盖归档证据。不要在普通游戏中加载本实验扩展。
+平台名为 windows-x64、windows-arm64、linux-x64、linux-arm64、macos-x64 或 macos-arm64。Windows 可用 Git Bash 和 python。新测量写入 refcount/results/，不覆盖已归档数据。

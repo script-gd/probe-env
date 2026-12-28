@@ -1,0 +1,19 @@
+platform,variant,cpu,bind,rc,pending,ref,unref,get
+linux-x64,editor,AMD EPYC 7763 64-Core Processor,88,272,280,0x527f520,0x52852f0,0x527f620
+linux-x64,debug,AMD EPYC 7763 64-Core Processor,88,224,232,0x35298e0,0x3530820,0x35283e0
+linux-x64,release,AMD EPYC 7763 64-Core Processor,72,216,224,0x341eb90,0x33ed9c0,0x33ea910
+linux-arm64,editor,ARM implementer 0x41 part 0xd84,88,280,288,0x49c3a90,0x49c8a70,0x49c3ba0
+linux-arm64,debug,ARM implementer 0x41 part 0xd84,88,232,240,0x2fd65e0,0x2fdcfc0,0x2fd53f0
+linux-arm64,release,ARM implementer 0x41 part 0xd84,72,224,232,0x2e89770,0x2e7d4c0,0x2e7d4b0
+windows-x64,editor,AMD EPYC 7763 64-Core Processor,88,248,256,0x3c189f0,0x3c18890,0x3c18880
+windows-x64,debug,AMD EPYC 7763 64-Core Processor,88,192,200,0x2961860,0x2961710,0x2961700
+windows-x64,release,AMD EPYC 7763 64-Core Processor,72,184,192,0x2d8d5a0,0x2d8d440,0x2d8d430
+windows-arm64,editor,Cobalt 100,88,248,256,0xdcbdec,0xdcbee8,0xdccc8c
+windows-arm64,debug,Cobalt 100,88,192,200,0xbc5960,0xbc5a5c,0xbc6800
+windows-arm64,release,Cobalt 100,72,184,192,0xb24d10,0xb24e0c,0xb255e4
+macos-x64,editor,Intel(R) Core(TM) i7-8700B CPU @ 3.20GHz,88,296,304,0x6542bc0,0x6542cd0,0x65430f0
+macos-x64,debug,Intel(R) Core(TM) i7-8700B CPU @ 3.20GHz,88,248,256,0x4105a40,0x4105b50,0x4105f70
+macos-x64,release,Intel(R) Core(TM) i7-8700B CPU @ 3.20GHz,72,240,248,0x3aef2d0,0x3aef3e0,0x3aef770
+macos-arm64,editor,Apple M1 (Virtual),88,296,304,0x5115da8,0x5115ea8,0x51162c8
+macos-arm64,debug,Apple M1 (Virtual),88,248,256,0x362a4ac,0x362a5a8,0x362a9c4
+macos-arm64,release,Apple M1 (Virtual),72,240,248,0x3429128,0x3429240,0x34295e8
