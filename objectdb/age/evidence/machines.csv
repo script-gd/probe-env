@@ -1,0 +1,7 @@
+target,engine_lock,cpu,platform,image,godot,executable_sha256
+linux-x64,atomic_bool_cas,AMD EPYC 9V74 80-Core Processor,Linux-7.0.0-1020-azure-x86_64-with-glibc2.39,20261129.29.1,Godot_v4.8-stable_linux.x86_64,282e94c68452b889e85f8ce42bc08ddc3bab8fce0633c567ddd4856c02e1942a
+linux-arm64,atomic_bool_cas,Neoverse-V3,Linux-7.0.0-1020-azure-aarch64-with-glibc2.39,20261213.212.1,Godot_v4.8-stable_linux.arm64,5557ed57abb55d14f41e1142e8c55ee6276fda5ee4785976b3f0bbbffe2a46fb
+windows-x64,atomic_bool_cas,AMD EPYC 7763 64-Core Processor,Windows-2025Server-10.0.26100-SP0,20261213.340.1,Godot_v4.8-stable_win64.exe,8c7728414c31641c0ce9411dc0e00f2f06915890d7fbf94e63b6592379ee491c
+windows-arm64,atomic_bool_cas,Cobalt 100,Windows-11-10.0.26200-SP0,20261213.244.1,Godot_v4.8-stable_windows_arm64.exe,d22e0bdd0fd065076b26708452572b322ebf6e370b850c1b8724d739a5b711a0
+macos-x64,os_unfair_lock,Intel(R) Core(TM) i7-8700B CPU @ 3.20GHz,macOS-26.7.3-x86_64-i386-64bit-Mach-O,20261215.0952.1,Godot_v4.8-stable_macos.x86_64,549ff9705538e0196103bc7c8f1f4f64fe2d1cabe4f6858a526c9043e44005d8
+macos-arm64,os_unfair_lock,Apple M1 (Virtual),macOS-26.7.3-arm64-arm-64bit-Mach-O,20261215.0569.1,Godot_v4.8-stable_macos.arm64,c10b61184966c27232258c8d9a803a73d1baa311c246a1b31c540393f822c64b
