@@ -1,0 +1,11 @@
+[configuration]
+entry_symbol = "bench_init"
+compatibility_minimum = "4.8"
+reloadable = false
+[libraries]
+linux.x86_64 = "res://ext/libprobe.so"
+linux.arm64 = "res://ext/libprobe.so"
+windows.x86_64 = "res://ext/probe.dll"
+windows.arm64 = "res://ext/probe.dll"
+macos.x86_64 = "res://ext/libprobe.dylib"
+macos.arm64 = "res://ext/libprobe.dylib"

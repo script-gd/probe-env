@@ -1,0 +1,12 @@
+/.godot/
+/runtime/
+/results/
+/gdextension_interface.h
+/__pycache__/
+*.dll
+*.dylib
+*.so
+*.obj
+*.lib
+*.exp
+*.uid
