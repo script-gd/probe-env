@@ -1,0 +1,29 @@
+name: RefCounted 100k | macOS 15 ARM64
+on:
+  push:
+    branches: [refcount-live-48]
+    paths: ['.github/workflows/refcount-macos15.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  benchmark:
+    name: macos-arm64
+    runs-on: macos-15
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - name: Build and run native probe
+        shell: bash
+        run: |
+          set -eu
+          python3 -u refcount/build.py macos-arm64
+          python3 -u refcount/run.py "$(< refcount/runtime/engine.txt)" macos-arm64
+      - uses: actions/upload-artifact@v6
+        if: always()
+        with:
+          name: refcount-macos-arm64
+          path: refcount/results/
+          if-no-files-found: warn
