@@ -111,7 +111,12 @@ void benchmark() {
         const unsigned w=(k+r)%2;
         const auto &input=work[w];
         for (unsigned col=0; col<TOTAL; ++col) {
-            const unsigned i=perm[(col+r+w)%TOTAL];
+            // Even-size Williams design. Both position and within-block
+            // immediate predecessor are balanced for each workload. A simple
+            // rotation would leave the same neighbour in 19 of 20 rounds.
+            static_assert(TOTAL%2==0);
+            const unsigned offset=(col%2) ? (col+1)/2 : TOTAL-col/2;
+            const unsigned i=perm[(offset+r+w*(TOTAL/2))%TOTAL];
             const auto m=method(i);
             unsigned hits=0;
             auto ct=cpu_stamp(), start=stamp();

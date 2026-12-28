@@ -8,6 +8,7 @@ All ratios are medians of matched comparisons within a process and round.
 The null predicates use official_null as their baseline. full_over_validator
 is defined for the five direct validator variants only.
 """
+from collections import Counter
 import csv
 import re
 import sys
@@ -67,6 +68,7 @@ def check_log(path, pct):
 def read_run(path, pct, run, passes=None):
     check_log(path.with_suffix(".log"), pct)
     records = {}
+    sequences = {(w, r): [] for w in WORKLOADS for r in ROUNDS}
     with path.open(encoding="utf-8-sig", newline="") as stream:
         reader = csv.reader(stream)
         if next(reader, None) != FIELDS:
@@ -89,8 +91,15 @@ def read_run(path, pct, run, passes=None):
                     hits != queries * hit_pct // 100 or wall <= 0 or cpu < 0):
                 raise ValueError(f"{where}: invalid passes, queries, hits or timers for {key}")
             records[key] = wall
+            sequences[row[2], rnd].append(row[3])
     if len(records) != len(EXPECTED):
         raise ValueError(f"{path}: missing {len(EXPECTED) - len(records)} samples")
+    expected_pairs = Counter((a,b) for a in MODES for b in MODES if a != b)
+    for w in WORKLOADS:
+        seq = [sequences[w,r] for r in ROUNDS]
+        pairs = Counter(pair for line in seq for pair in zip(line, line[1:]))
+        if pairs != expected_pairs or any(set(col) != set(MODES) for col in zip(*seq)):
+            raise ValueError(f"{path}: incomplete position or predecessor balance for {w}")
     return passes, records
 
 
