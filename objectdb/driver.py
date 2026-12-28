@@ -97,7 +97,7 @@ def build(source):
         if not vs: raise SystemExit('missing Visual Studio')
         dev=Path(vs)/'Common7/Tools/VsDevCmd.bat'
         cmd=rt/'compile.cmd'
-        cmd.write_text('@echo off\ncall "'+str(dev)+'" -arch='+arch+' -host_arch='+arch+' -no_logo\nif errorlevel 1 exit /b 1\ncl /O2 /std:c++17 /DNOMINMAX /EHsc /utf-8 /LD '+source+' /Fe:ext/bench.dll /link /INCREMENTAL:NO\n',encoding='ascii')
+        cmd.write_text('@echo off\ncall "'+str(dev)+'" -arch='+arch+' -host_arch='+arch+' -no_logo\nif errorlevel 1 exit /b 1\ncl /O2 /std:c++17 /DNOMINMAX /D_CRT_SECURE_NO_WARNINGS /EHsc /utf-8 /LD '+source+' /Fe:ext/bench.dll /link /INCREMENTAL:NO\n',encoding='ascii')
         call('cmd.exe','/d','/c',cmd)
     else:
         cc = 'clang++' if system=='macos' else 'g++'
@@ -112,3 +112,27 @@ def launch():
 build('inspect.cpp')
 launch()
 print('ENTRY', (out/'entry.txt').read_text().strip())
+if not Path('bench.cpp').is_file():
+    raise SystemExit(0)
+build('bench.cpp')
+for f in out.glob('run*.csv'):
+    raise SystemExit('Use a clean output directory. Found '+str(f))
+n=int(os.getenv('ODB_RUNS','5'))
+if not 1<=n<=30: raise SystemExit('invalid runs')
+env.update(ODB_ROUNDS='17', ODB_PASSES='24')
+for i in range(1,n+1):
+    env.update(ODB_RUN=str(i),ODB_CSV=f'results/run{i}.csv')
+    for fname in ('error.txt','probe.log'):
+        (out/fname).unlink(missing_ok=True)
+    try:
+        launch()
+    finally:
+        for fname in ('error.txt','probe.log'):
+            f=out/fname
+            if f.is_file():
+                print(f.read_text(encoding='utf-8'))
+                f.rename(out/f'run{i}-{fname}')
+    log=(out/f'run{i}-probe.log').read_text()
+    if 'BENCH_PASS postcheck=ok samples=867' not in log or 'stale=100000 reused=100000 mismatches=0' not in log:
+        raise SystemExit('missing integrity checks')
+call(sys.executable,'summarize.py',out)

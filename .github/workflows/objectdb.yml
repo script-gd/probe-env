@@ -2,7 +2,7 @@ name: ObjectDB 100k | native Godot 4.8
 on:
   push:
     branches: [objectdb-live-48]
-    paths: ['objectdb/**', '.github/workflows/objectdb.yml']
+    paths: ['objectdb/*.cpp', 'objectdb/*.hpp', 'objectdb/*.py', 'objectdb/Main.*', 'objectdb/project.godot', 'objectdb/ext/**', '.github/workflows/objectdb.yml']
   workflow_dispatch:
 permissions:
   contents: read
@@ -20,7 +20,7 @@ jobs:
           - {os: windows-2025, target: windows-x64}
           - {os: windows-11-arm, target: windows-arm64}
           - {os: macos-26-intel, target: macos-x64}
-          - {os: macos-26, target: macos-arm64}
+          - {os: macos-15, target: macos-arm64}
     steps:
       - uses: actions/checkout@v5
         with:
