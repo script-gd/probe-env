@@ -2,7 +2,7 @@ name: ObjectDB 100k | native Godot 4.8
 on:
   push:
     branches: [objectdb-live-48]
-    paths: ['objectdb/*.cpp', 'objectdb/*.hpp', 'objectdb/*.py', 'objectdb/Main.*', 'objectdb/project.godot', 'objectdb/ext/**', '.github/workflows/objectdb.yml']
+    paths: ['objectdb/*.cpp', 'objectdb/*.hpp', 'objectdb/*.py', 'objectdb/Main.*', 'objectdb/project.godot', 'objectdb/ext/**', 'objectdb/binding/**', '.github/workflows/objectdb.yml']
   workflow_dispatch:
 permissions:
   contents: read
@@ -30,7 +30,7 @@ jobs:
         shell: bash
         run: |
           if [[ "$RUNNER_OS" == Windows ]]; then py=python; else py=python3; fi
-          "$py" -u driver.py ${{ matrix.target }}
+          "$py" -u driver.py ${{ matrix.target }} both
       - uses: actions/upload-artifact@v6
         if: always()
         with:

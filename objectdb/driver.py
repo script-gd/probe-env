@@ -109,6 +109,25 @@ def build(source):
             call(cc,'-std=c++17','-O3','-fvisibility=hidden','-fPIC','-shared',source,'-o','ext/libbench.so','-ldl')
 def launch():
     call(godot,'--headless','--single-threaded-scene','--path',ROOT)
+n=int(os.getenv('ODB_RUNS','5'))
+if not 1<=n<=30: raise SystemExit('invalid runs')
+
+suite = sys.argv[2] if len(sys.argv)>2 else 'objectdb'
+if suite not in ('objectdb','binding','both'):
+    raise SystemExit('expected objectdb, binding or both')
+if suite in ('binding','both'):
+    handles = out/'binding'
+    handles.mkdir(exist_ok=True)
+    if any(handles.glob('run*.csv')):
+        raise SystemExit('Use a clean output directory for binding')
+    build('binding/handles.cpp')
+    for i in range(1,n+1):
+        env.update(ODB_RUN=str(i),ODB_CSV=f'results/binding/run{i}.csv')
+        call(godot,'--headless','--single-threaded-scene','--path',ROOT,'res://binding/Handles.tscn')
+    call(sys.executable,'binding/summarize_handles.py',handles,str(n))
+    if suite == 'binding':
+        raise SystemExit(0)
+
 build('inspect.cpp')
 launch()
 print('ENTRY', (out/'entry.txt').read_text().strip())
@@ -117,8 +136,6 @@ if not Path('bench.cpp').is_file():
 build('bench.cpp')
 for f in out.glob('run*.csv'):
     raise SystemExit('Use a clean output directory. Found '+str(f))
-n=int(os.getenv('ODB_RUNS','5'))
-if not 1<=n<=30: raise SystemExit('invalid runs')
 env.update(ODB_ROUNDS='17', ODB_PASSES='24')
 for i in range(1,n+1):
     env.update(ODB_RUN=str(i),ODB_CSV=f'results/run{i}.csv')
